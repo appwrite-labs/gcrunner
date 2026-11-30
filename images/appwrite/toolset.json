@@ -7,6 +7,11 @@
   "docker": {
     "group_members": ["runner"]
   },
+  "php": {
+    "version": "8.5",
+    "ppa": "ondrej/php",
+    "extensions": ["curl", "mbstring", "xml", "zip", "intl", "bcmath"]
+  },
   "services": {
     "remove_snapd": true,
     "disable": [
