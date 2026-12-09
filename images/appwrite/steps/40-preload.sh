@@ -12,6 +12,16 @@ for image in $(jq -r '.preload.images[]' "${APPWRITE_TOOLSET}"); do
     docker pull --quiet "${image}"
 done
 
+# Service images with a fixed tag; a service whose image is set per run is skipped.
+for compose in $(jq -r '.preload.compose[]' "${APPWRITE_TOOLSET}"); do
+    curl -sfL --retry 3 "${compose}" \
+        | yq '.services[].image | select(. != null and (contains("$") | not))' \
+        | sort -u \
+        | while read -r image; do
+            docker pull --quiet "${image}"
+        done
+done
+
 jq -c '.preload.latest_tag_of[]' "${APPWRITE_TOOLSET}" | while read -r entry; do
     repository=$(jq -r '.repository' <<<"${entry}")
     prefix=$(jq -r '.tag_prefix' <<<"${entry}")
