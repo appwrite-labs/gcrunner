@@ -62,6 +62,17 @@ variable "registry_retention_days" {
   }
 }
 
+variable "task_dispatch_rate" {
+  description = "Tasks per second the queue hands to the orchestrator; a burst of jobs larger than this waits its turn before its VMs are created"
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.task_dispatch_rate > 0 && var.task_dispatch_rate <= 500
+    error_message = "task_dispatch_rate must be between 1 and 500, the Cloud Tasks ceiling."
+  }
+}
+
 variable "telemetry_endpoint" {
   description = "OTLP/HTTP base URL to push the orchestrator's metrics to (for Prometheus, its /api/v1/otlp path); empty disables metrics"
   type        = string
