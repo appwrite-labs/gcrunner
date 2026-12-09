@@ -65,6 +65,12 @@ const (
 	outcomeUnresolved    = "unresolved"
 )
 
+// What became of a job whose spot VM was preempted under it.
+const (
+	preemptionRerun     = "rerun"
+	preemptionExhausted = "exhausted"
+)
+
 // Outcomes of one Cloud Tasks attempt.
 const (
 	taskOutcomeOK        = "ok"
@@ -78,6 +84,7 @@ type instruments struct {
 	jobDuration   metric.Float64Histogram
 	webhookLag    metric.Float64Histogram
 	vmCreates     metric.Int64Counter
+	preemptions   metric.Int64Counter
 	tasks         metric.Int64Counter
 	taskRetries   metric.Int64Histogram
 }
@@ -212,6 +219,9 @@ func newInstruments(provider metric.MeterProvider) instruments {
 	vmCreates, _ := meter.Int64Counter("gcrunner.vm.creates",
 		metric.WithUnit("{attempt}"),
 		metric.WithDescription("VM creation attempts, one per zone tried, by outcome"))
+	preemptions, _ := meter.Int64Counter("gcrunner.job.preemptions",
+		metric.WithUnit("{job}"),
+		metric.WithDescription("Jobs that failed because their spot VM was preempted while they ran, by what was done about it"))
 	tasks, _ := meter.Int64Counter("gcrunner.tasks",
 		metric.WithUnit("{attempt}"),
 		metric.WithDescription("Cloud Tasks attempts by outcome"))
@@ -225,6 +235,7 @@ func newInstruments(provider metric.MeterProvider) instruments {
 		jobDuration:   jobDuration,
 		webhookLag:    webhookLag,
 		vmCreates:     vmCreates,
+		preemptions:   preemptions,
 		tasks:         tasks,
 		taskRetries:   taskRetries,
 	}
@@ -291,6 +302,15 @@ func recordVMCreate(ctx context.Context, zone, machineType string, spot bool, ou
 		attribute.String(attributeZone, zone),
 		attribute.String(attributeMachineType, machineType),
 		attribute.Bool(attributeSpot, spot),
+		attribute.String(attributeOutcome, outcome),
+	))
+}
+
+// recordPreemption counts a job lost to a preempted VM. A retried task counts it again.
+func recordPreemption(ctx context.Context, event WorkflowJobEvent, outcome string) {
+	getTelemetry().preemptions.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(attributeRepository, event.Repository.FullName),
+		attribute.String(attributeWorkflow, event.WorkflowJob.WorkflowName),
 		attribute.String(attributeOutcome, outcome),
 	))
 }

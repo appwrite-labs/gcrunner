@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/api/option"
 )
 
@@ -212,19 +213,33 @@ func TestOnlyAJobPreemptedWhileRunningIsRerun(t *testing.T) {
 		attempt     int
 		preemptedAt []time.Time
 		reruns      int
+		counted     string
 	}{
-		"preempted mid-run":               {1, []time.Time{during}, 1},
-		"failed on its own":               {1, nil, 0},
-		"preempted after it finished":     {1, []time.Time{jobEnd.Add(time.Minute)}, 0},
-		"preempted on the second attempt": {2, []time.Time{during}, 1},
-		"preempted on the third attempt":  {3, []time.Time{during}, 0},
+		"preempted mid-run":               {1, []time.Time{during}, 1, preemptionRerun},
+		"failed on its own":               {1, nil, 0, ""},
+		"preempted after it finished":     {1, []time.Time{jobEnd.Add(time.Minute)}, 0, ""},
+		"preempted on the second attempt": {2, []time.Time{during}, 1, preemptionRerun},
+		"preempted on the third attempt":  {3, []time.Time{during}, 0, preemptionExhausted},
 	} {
+		collect := collectMetrics(t)
 		gh := &github{rerunStatus: http.StatusCreated}
 		if code := failedJob(t, c.attempt, gh, c.preemptedAt...); code != http.StatusOK {
 			t.Errorf("%s: status %d, want 200", name, code)
 		}
 		if gh.reruns != c.reruns {
 			t.Errorf("%s: %d reruns, want %d", name, gh.reruns, c.reruns)
+		}
+		collected := collect()
+		for _, outcome := range []string{preemptionRerun, preemptionExhausted} {
+			want := int64(0)
+			if outcome == c.counted {
+				want = 1
+			}
+			got := counter(t, collected, "gcrunner.job.preemptions", attribute.String("repo_full_name", cloudRepository.FullName),
+				attribute.String("workflow_name", ""), attribute.String("outcome", outcome))
+			if got != want {
+				t.Errorf("%s: %d preemptions counted as %s, want %d", name, got, outcome, want)
+			}
 		}
 	}
 }

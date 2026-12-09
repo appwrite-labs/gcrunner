@@ -788,9 +788,11 @@ func rerunIfPreempted(ctx context.Context, event WorkflowJobEvent, instanceName 
 	}
 	ran := job.CompletedAt.Sub(job.StartedAt).Round(time.Second)
 	if job.RunAttempt >= rerunAttempts {
+		recordPreemption(ctx, event, preemptionExhausted)
 		log.Printf("Job %d: preempted after %s on attempt %d, not rerunning past attempt %d", job.ID, ran, job.RunAttempt, rerunAttempts)
 		return nil
 	}
+	recordPreemption(ctx, event, preemptionRerun)
 	log.Printf("Job %d: preempted after %s, rerunning (attempt %d)", job.ID, ran, job.RunAttempt+1)
 	if err := rerunWorkflowJob(ctx, event.Repository.Owner.Login, event.Repository.Name, job); err != nil {
 		return fmt.Errorf("rerun job %d: %w", job.ID, err)
