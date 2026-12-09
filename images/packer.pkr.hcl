@@ -30,6 +30,8 @@ source "googlecompute" "runner" {
   }
   machine_type            = var.machine_type
   disk_size               = var.disk_size
+  # Registering the image outlasts the 5m default once the preloads are on the disk.
+  state_timeout           = "30m"
   access_token            = var.access_token
   service_account_email   = var.build_service_account
   scopes                  = ["https://www.googleapis.com/auth/cloud-platform"]
