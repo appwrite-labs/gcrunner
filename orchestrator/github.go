@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -58,6 +59,9 @@ func generateJITConfig(ctx context.Context, owner, repo, runnerName string, labe
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Content-Type", "application/json")
 
+	if wait := time.Until(time.Unix(0, registrationPause.Load())); wait > 0 {
+		return "", &rateLimitError{Wait: wait}
+	}
 	resp, err := githubClient.Do(req)
 	if err != nil {
 		return "", err
@@ -66,7 +70,12 @@ func generateJITConfig(ctx context.Context, owner, repo, runnerName string, labe
 
 	if resp.StatusCode != http.StatusCreated {
 		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("GitHub returned %d: %s", resp.StatusCode, string(respBody))
+		refused := &githubError{Status: resp.StatusCode, Body: string(respBody)}
+		if wait, limited := secondaryLimit(resp, refused.Body); limited {
+			registrationPause.Store(time.Now().Add(wait).UnixNano())
+			return "", errors.Join(&rateLimitError{Wait: wait}, refused)
+		}
+		return "", refused
 	}
 
 	var result struct {
@@ -317,6 +326,35 @@ type githubError struct {
 
 func (e *githubError) Error() string {
 	return fmt.Sprintf("GitHub returned %d: %s", e.Status, e.Body)
+}
+
+// rateLimitError is GitHub's secondary rate limit: it wants no request for Wait.
+type rateLimitError struct {
+	Wait time.Duration
+}
+
+func (e *rateLimitError) Error() string {
+	return fmt.Sprintf("GitHub secondary rate limit, retry in %s", e.Wait.Round(time.Second))
+}
+
+// rateLimitWait is what GitHub asks for when its answer names no time.
+const rateLimitWait = time.Minute
+
+// registrationPause is when this instance may next register a runner, in Unix nanoseconds.
+var registrationPause atomic.Int64
+
+// secondaryLimit reports whether resp is a secondary rate limit, and how long to stay away.
+func secondaryLimit(resp *http.Response, body string) (time.Duration, bool) {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	if !strings.Contains(body, "secondary rate limit") {
+		return 0, false
+	}
+	if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second, true
+	}
+	return rateLimitWait, true
 }
 
 // isForbidden reports whether GitHub refused the request for lack of a

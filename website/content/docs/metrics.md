@@ -24,7 +24,7 @@ Every series carries `service_name="gcrunner"`, `service_namespace=<project>`, `
 | `gcrunner_job_duration_seconds` | `repo_full_name`, `workflow_name` | Histogram of job started to job completed. |
 | `gcrunner_vm_creates_total` | `zone`, `machine_type`, `spot`, `outcome` | One per zone tried. `outcome` is `created`, `quota`, `retryable`, `fatal`, `permanent`, `already_exists` or `unresolved` (no machine type matched in that zone). |
 | `gcrunner_job_preemptions_total` | `repo_full_name`, `workflow_name`, `outcome` | One per job that failed because its spot VM was preempted while it ran. `outcome` is `rerun` or `exhausted` (already on its last attempt). A VM preempted before it took a job is not counted. |
-| `gcrunner_tasks_total` | `task`, `outcome` | One per Cloud Tasks attempt. `outcome` is `ok`, `error` (handed back for retry) or `permanent` (dropped). |
+| `gcrunner_tasks_total` | `task`, `outcome` | One per Cloud Tasks attempt. `outcome` is `ok`, `error` (handed back for retry), `deferred` (scheduled again after GitHub's secondary rate limit) or `permanent` (dropped). |
 | `gcrunner_task_retries` | `task` | Histogram of how many times Cloud Tasks had already retried the attempt being handled. A queue full of deep retries with no VMs created is an installation that has stopped, while nothing reports a failure. |
 
 Counters are cumulative and a series starts at the moment of its first event, so a Prometheus with `--enable-feature=created-timestamp-zero-ingestion` sees the zero before the first increment and `increase()` counts it. Without that flag, a series that records one event and never moves again reads as no increase.

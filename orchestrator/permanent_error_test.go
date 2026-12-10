@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	computepb "cloud.google.com/go/compute/apiv1/computepb"
 )
@@ -67,10 +69,12 @@ func TestAMachineTypeMissingInOneZoneMovesToTheNext(t *testing.T) {
 	}
 }
 
-// queuedTask posts a queued job to /task/queued as Cloud Tasks does, with VM
-// provisioning failing as given, and reports the status code.
-func queuedTask(t *testing.T, provision error) int {
+// queuedTask posts a job queued age ago to /task/queued as Cloud Tasks does,
+// with VM provisioning failing as given, and reports the status code and the
+// tasks it scheduled.
+func queuedTask(t *testing.T, provision error, age time.Duration) (int, []scheduledTask) {
 	t.Helper()
+	scheduled := recordSchedule(t)
 	originalProvision, originalFetch := provisionVM, fetchRepositoryFile
 	t.Cleanup(func() {
 		provisionVM, fetchRepositoryFile = originalProvision, originalFetch
@@ -82,7 +86,7 @@ func queuedTask(t *testing.T, provision error) int {
 
 	body, err := json.Marshal(WorkflowJobEvent{
 		Action:      "queued",
-		WorkflowJob: WorkflowJob{ID: 42, RunID: 7, Labels: []string{"gcrunner=7/machine=n2-standard-2"}},
+		WorkflowJob: WorkflowJob{ID: 42, RunID: 7, Labels: []string{"gcrunner=7/machine=n2-standard-2"}, CreatedAt: time.Now().Add(-age)},
 		Repository:  Repository{FullName: "acme/app", Name: "app", Owner: RepositoryOwner{Login: "acme"}},
 	})
 	if err != nil {
@@ -92,17 +96,43 @@ func queuedTask(t *testing.T, provision error) int {
 	request.Header.Set("X-CloudTasks-TaskName", "task-42")
 	response := httptest.NewRecorder()
 	HandleTask(response, request)
-	return response.Code
+	return response.Code, *scheduled
 }
 
 // Cloud Tasks retries anything but a 2xx, so a permanent failure is
 // acknowledged to drop the task, while any other failure is still handed back.
+// A secondary rate limit is acknowledged too, with the task scheduled again
+// for when GitHub takes requests, until the job has waited too long.
 func TestQueuedTaskRetriesOnlyWhatCanSucceed(t *testing.T) {
 	permanent := errors.Join(errPermanent, errors.New(deletedImageError))
-	if code := queuedTask(t, permanent); code != http.StatusOK {
+	if code, _ := queuedTask(t, permanent, 0); code != http.StatusOK {
 		t.Errorf("deleted image: status %d, want 200 so Cloud Tasks does not retry", code)
 	}
-	if code := queuedTask(t, errors.New("every zone out of quota")); code != http.StatusInternalServerError {
+	if code, _ := queuedTask(t, errors.New("every zone out of quota"), 0); code != http.StatusInternalServerError {
 		t.Errorf("quota: status %d, want 500 so Cloud Tasks retries", code)
+	}
+	limited := fmt.Errorf("generate JIT config: %w", &rateLimitError{Wait: 3 * time.Minute})
+	code, scheduled := queuedTask(t, limited, 0)
+	if code != http.StatusOK || len(scheduled) != 1 || scheduled[0].path != "/task/queued" || scheduled[0].event.WorkflowJob.ID != 42 ||
+		time.Until(scheduled[0].at).Round(time.Minute) != 3*time.Minute {
+		t.Errorf("rate limit: status %d, scheduled %+v, want 200 and job 42 queued again in 3m", code, scheduled)
+	}
+	if code, scheduled := queuedTask(t, limited, deferLimit); code != http.StatusInternalServerError || len(scheduled) != 0 {
+		t.Errorf("rate limit past the limit: status %d, scheduled %v, want 500 and nothing scheduled", code, scheduled)
+	}
+}
+
+// GitHub prolongs a secondary rate limit for a client that keeps asking, so
+// after one refusal no registration is sent until the wait it named is over.
+func TestARateLimitedRegistrationIsNotRepeatedBeforeItsWait(t *testing.T) {
+	gh := &github{registrationWait: "180", tokenExpiry: time.Now().Add(time.Hour)}
+	useGitHub(t, gh)
+	t.Cleanup(func() { registrationPause.Store(0) })
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := generateJITConfig(context.Background(), "appwrite-labs", "cloud", "gcrunner-7-42", nil)
+		var limited *rateLimitError
+		if !errors.As(err, &limited) || limited.Wait.Round(time.Minute) != 3*time.Minute || gh.registrations != 1 {
+			t.Errorf("attempt %d: %v after %d requests, want a 3m rate limit after one", attempt, err, gh.registrations)
+		}
 	}
 }

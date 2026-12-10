@@ -57,6 +57,9 @@ type github struct {
 	tokenStatus     int
 	tokenRelease    chan struct{}
 	tokens          atomic.Int32
+	// registrationWait is the Retry-After of a secondary rate limit on runner registration.
+	registrationWait string
+	registrations    int
 }
 
 func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -99,6 +102,12 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 		g.rerunIDs = append(g.rerunIDs, strings.Split(req.URL.Path, "/")[6])
 		return answer(g.rerunStatus, `{"message": "This workflow is already running"}`)
 	case strings.HasSuffix(req.URL.Path, "/actions/runners/generate-jitconfig"):
+		g.registrations++
+		if g.registrationWait != "" {
+			limited, _ := answer(http.StatusForbidden, `{"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`)
+			limited.Header.Set("Retry-After", g.registrationWait)
+			return limited, nil
+		}
 		return answer(http.StatusCreated, `{"encoded_jit_config": "jit"}`)
 	case strings.HasSuffix(req.URL.Path, "/actions/runners"):
 		return answer(http.StatusOK, `{"runners": []}`)
