@@ -604,7 +604,8 @@ func jobStatus(ctx context.Context, owner, repo string, jobID int64) (string, er
 // number, keeping the runner and start time, so a later attempt alone does not
 // show this job was rerun, and the copy's id is the one GitHub will rerun.
 func listedJob(ctx context.Context, owner, repo string, job WorkflowJob, installationToken string) (*WorkflowJob, error) {
-	const perPage = 100
+	// GitHub answers 502 after 10s, which larger pages of a rerun's jobs take.
+	const perPage = 20
 	for page := 1; ; page++ {
 		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs/%d/jobs?filter=latest&per_page=%d&page=%d", owner, repo, job.RunID, perPage, page)
 		resp, err := githubRequest(ctx, "GET", endpoint, installationToken)
