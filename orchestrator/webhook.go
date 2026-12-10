@@ -512,6 +512,8 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		recordTask(ctx, task, retryCount, taskOutcomeOK)
+	case errors.Is(err, errDeferred):
+		recordTask(ctx, task, retryCount, taskOutcomeDeferred)
 	case errors.Is(err, errPermanent):
 		// Acknowledged, not retried: the next attempt fails the same way and
 		// only holds a queue slot. The job stays queued on GitHub either way.
@@ -529,11 +531,44 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleQueued(ctx context.Context, event WorkflowJobEvent) error {
+	deferrable := time.Since(event.WorkflowJob.CreatedAt) < deferLimit
+	// Asked before any request, since the lookups ahead of the registration count against the limit too.
+	if wait := registrationWait(); wait > 0 && deferrable && parseJobLabels(event.WorkflowJob.Labels) != nil {
+		return deferQueued(ctx, event, wait)
+	}
 	runner, err := provisionJob(ctx, event)
+	var limited *rateLimitError
+	if errors.As(err, &limited) && deferrable {
+		return deferQueued(ctx, event, limited.Wait)
+	}
 	if err != nil || runner == nil {
 		return err
 	}
 	return scheduleCheck(ctx, checkTask{WorkflowJobEvent: event, Runner: *runner, Step: 1})
+}
+
+// deferLimit is how long after a job was queued its task is still put off;
+// past it the failure goes back to Cloud Tasks and shows as an error.
+const deferLimit = 2 * time.Hour
+
+var errDeferred = errors.New("task deferred")
+
+// deferQueued schedules the queued task again once GitHub takes requests,
+// since a retry before then is refused and prolongs the limit. Cloud Tasks
+// also slows the whole queue on a 5xx, so the attempt is acknowledged.
+func deferQueued(ctx context.Context, event WorkflowJobEvent, wait time.Duration) error {
+	id := event.WorkflowJob.ID
+	body, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("encode job %d: %w", id, err)
+	}
+	at := time.Now().Add(wait)
+	name := fmt.Sprintf("job-%d-queued-%d", id, at.Unix())
+	if err := schedule(ctx, "/task/queued", body, name, at); err != nil && status.Code(err) != codes.AlreadyExists {
+		return fmt.Errorf("defer job %d: %w", id, err)
+	}
+	log.Printf("Job %d: GitHub secondary rate limit, trying again in %s", id, wait.Round(time.Second))
+	return errDeferred
 }
 
 // provisionJob creates the job's VM and returns the runner it resolved, or nil
