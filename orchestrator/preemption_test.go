@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,6 +118,9 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 		if latest == nil {
 			latest = []WorkflowJob{build}
 		}
+		size, _ := strconv.Atoi(req.URL.Query().Get("per_page"))
+		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
+		latest = latest[min((page-1)*size, len(latest)):min(page*size, len(latest))]
 		jobs, err := json.Marshal(map[string][]WorkflowJob{"jobs": latest})
 		if err != nil {
 			return nil, err
@@ -348,9 +352,14 @@ func copied(job WorkflowJob, id int64) WorkflowJob {
 
 // Two jobs preempted in one run each ask for a rerun, and the first to get it
 // carries the other into the new attempt still failed. The second must rerun
-// that copy, or the run stays red with nothing left to rerun it.
+// that copy, or the run stays red with nothing left to rerun it. The copy is
+// found on a later page of a large run's jobs too.
 func TestAJobCarriedIntoAnotherJobsRerunIsStillRerun(t *testing.T) {
-	gh := &github{rerunStatus: http.StatusCreated, latest: []WorkflowJob{copied(build, 60), lintRerun}}
+	latest := make([]WorkflowJob, 45, 46)
+	for index := range latest {
+		latest[index] = lintRerun
+	}
+	gh := &github{rerunStatus: http.StatusCreated, latest: append(latest, copied(build, 60))}
 	if code := failedJob(t, 1, gh, jobStart.Add(5*time.Minute)); code != http.StatusOK || len(gh.rerunIDs) != 1 || gh.rerunIDs[0] != "60" {
 		t.Errorf("status %d and reruns of %v, want 200 and one of job 60", code, gh.rerunIDs)
 	}
