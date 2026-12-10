@@ -117,6 +117,13 @@ func TestQueuedTaskRetriesOnlyWhatCanSucceed(t *testing.T) {
 		time.Until(scheduled[0].at).Round(time.Minute) != 3*time.Minute {
 		t.Errorf("rate limit: status %d, scheduled %+v, want 200 and job 42 queued again in 3m", code, scheduled)
 	}
+	registrationPause.Store(time.Now().Add(2 * time.Minute).UnixNano())
+	t.Cleanup(func() { registrationPause.Store(0) })
+	code, scheduled = queuedTask(t, errors.New("GitHub must not be asked during the pause"), 0)
+	if code != http.StatusOK || len(scheduled) != 1 || time.Until(scheduled[0].at).Round(time.Minute) != 2*time.Minute {
+		t.Errorf("during the pause: status %d, scheduled %+v, want 200 and the job queued again in 2m", code, scheduled)
+	}
+	registrationPause.Store(0)
 	if code, scheduled := queuedTask(t, limited, deferLimit); code != http.StatusInternalServerError || len(scheduled) != 0 {
 		t.Errorf("rate limit past the limit: status %d, scheduled %v, want 500 and nothing scheduled", code, scheduled)
 	}

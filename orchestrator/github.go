@@ -59,7 +59,7 @@ func generateJITConfig(ctx context.Context, owner, repo, runnerName string, labe
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Content-Type", "application/json")
 
-	if wait := time.Until(time.Unix(0, registrationPause.Load())); wait > 0 {
+	if wait := registrationWait(); wait > 0 {
 		return "", &rateLimitError{Wait: wait}
 	}
 	resp, err := githubClient.Do(req)
@@ -342,6 +342,11 @@ const rateLimitWait = time.Minute
 
 // registrationPause is when this instance may next register a runner, in Unix nanoseconds.
 var registrationPause atomic.Int64
+
+// registrationWait is how much of the pause is left.
+func registrationWait() time.Duration {
+	return time.Until(time.Unix(0, registrationPause.Load()))
+}
 
 // secondaryLimit reports whether resp is a secondary rate limit, and how long to stay away.
 func secondaryLimit(resp *http.Response, body string) (time.Duration, bool) {

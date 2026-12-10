@@ -531,9 +531,14 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleQueued(ctx context.Context, event WorkflowJobEvent) error {
+	deferrable := time.Since(event.WorkflowJob.CreatedAt) < deferLimit
+	// Asked before any request, since the lookups ahead of the registration count against the limit too.
+	if wait := registrationWait(); wait > 0 && deferrable && parseJobLabels(event.WorkflowJob.Labels) != nil {
+		return deferQueued(ctx, event, wait)
+	}
 	runner, err := provisionJob(ctx, event)
 	var limited *rateLimitError
-	if errors.As(err, &limited) && time.Since(event.WorkflowJob.CreatedAt) < deferLimit {
+	if errors.As(err, &limited) && deferrable {
 		return deferQueued(ctx, event, limited.Wait)
 	}
 	if err != nil || runner == nil {
