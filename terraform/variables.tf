@@ -63,9 +63,9 @@ variable "registry_retention_days" {
 }
 
 variable "task_dispatch_rate" {
-  description = "Tasks per second the queue hands to the orchestrator; a burst of jobs larger than this waits its turn before its VMs are created"
+  description = "Most tasks per second the queue hands to the orchestrator; Cloud Tasks ramps up to it from a few per second, and GitHub refuses runner registrations sustained above about 3 per second"
   type        = number
-  default     = 30
+  default     = 10
 
   validation {
     condition     = var.task_dispatch_rate > 0 && var.task_dispatch_rate <= 500
