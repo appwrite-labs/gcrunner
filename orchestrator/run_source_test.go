@@ -117,3 +117,22 @@ func TestAFailedRunLookupIsNotRemembered(t *testing.T) {
 		t.Errorf("retry after GitHub recovered: %v", err)
 	}
 }
+
+func TestRunSourceSharesSuccessfulRetryAfterInitial404(t *testing.T) {
+	withRunSourceLookup(t)
+	gh := &github{firstRunMissing: true, headRepository: "appwrite-labs/cloud"}
+	useGitHub(t, gh)
+	event := WorkflowJobEvent{WorkflowJob: WorkflowJob{ID: 42, RunID: 7}, Repository: cloudRepository}
+	results := make(chan error, 6)
+	for range cap(results) {
+		go func() { results <- checkRunSource(context.Background(), event) }()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gh.runLookups != 2 {
+		t.Fatalf("got %d run lookups, want two for all six jobs", gh.runLookups)
+	}
+}

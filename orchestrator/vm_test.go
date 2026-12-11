@@ -3,6 +3,7 @@ package function
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,15 @@ import (
 
 	computepb "cloud.google.com/go/compute/apiv1/computepb"
 	"google.golang.org/api/option"
+	"google.golang.org/protobuf/proto"
 )
+
+// Keep the runner image's environment inside the fixture. The CI host's
+// /etc/environment can replace PATH and bypass the fake VM services.
+func startupCommand(script, home string) *exec.Cmd {
+	paths := strings.NewReplacer("/home/runner", home, "/etc/environment", filepath.Join(home, "environment"))
+	return exec.Command("bash", "-c", paths.Replace(script))
+}
 
 // startVM creates a VM for a job and boots it: the startup script handed to
 // the zone that accepted the VM runs for real in a scratch runner home, with
@@ -52,7 +61,7 @@ func startVM(t *testing.T, zones string, fail map[string]error, home string) {
 
 	// Execute the full production startup, including Docker setup. Only the
 	// external host services are substituted; no production block is removed.
-	boot := exec.Command("bash", "-c", strings.ReplaceAll(script, "/home/runner", home))
+	boot := startupCommand(script, home)
 	boot.Dir = home
 	boot.Env = append(computeAPIEnvironment(t, host, home, 0, 0), "TEST_RUNNER_OBSERVED_MTU="+observedMTU)
 	if out, err := boot.CombinedOutput(); err != nil {
@@ -341,5 +350,67 @@ func TestADeleteThatFailsIsReported(t *testing.T) {
 	instances(t, http.StatusOK, http.StatusServiceUnavailable)
 	if err := deleteRunnerVM(context.Background(), "gcrunner-7-42"); err == nil {
 		t.Error("a failed delete was reported as done")
+	}
+}
+
+func TestUnknownInsertStopsZoneFallback(t *testing.T) {
+	for _, failure := range []string{"lost insert reply", "lost operation reply", "terminal quota"} {
+		t.Run(failure, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && failure != "lost insert reply" {
+					fmt.Fprint(w, `{"name":"op-1","status":"RUNNING"}`)
+					return
+				}
+				if failure == "terminal quota" {
+					fmt.Fprint(w, `{"name":"op-1","status":"DONE","httpErrorStatusCode":403,"error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}`)
+					return
+				}
+				// The operation may continue after a network failure. Use a malformed
+				// reply to avoid the SDK's automatic retries during this test.
+				fmt.Fprint(w, "truncated")
+			}))
+			defer server.Close()
+			original := computeOptions
+			t.Cleanup(func() { computeOptions = original })
+			computeOptions = []option.ClientOption{option.WithEndpoint(server.URL), option.WithoutAuthentication()}
+			err := createInstance(context.Background(), "zone", &computepb.Instance{Name: proto.String("vm")})
+			if err == nil || errors.Is(err, errInsertUnknown) != (failure != "terminal quota") {
+				t.Fatalf("unexpected insert outcome: %v", err)
+			}
+			zones, _ := provision(t, map[string]error{"europe-west3-a": err})
+			want := 1
+			if failure == "terminal quota" {
+				want = 2
+			}
+			if len(zones) != want {
+				t.Errorf("tried %v, want %d zones", zones, want)
+			}
+		})
+	}
+}
+
+func TestRetryPreservesRegistrationWhileInsertIsRunning(t *testing.T) {
+	gh := &github{registered: true, tokenExpiry: time.Now().Add(time.Hour)}
+	useGitHub(t, gh)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/aggregated/instances"):
+			fmt.Fprint(w, `{"items":{}}`)
+		case strings.HasSuffix(r.URL.Path, "/aggregated/operations"):
+			fmt.Fprint(w, `{"items":{"zones/z":{"operations":[{"name":"op-1","status":"RUNNING","targetLink":"https://compute.googleapis.com/compute/v1/projects/p/zones/z/instances/gcrunner-7-42"}]}}}`)
+		default:
+			t.Errorf("unexpected Compute request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	original := computeOptions
+	t.Cleanup(func() { computeOptions = original })
+	computeOptions = []option.ClientOption{option.WithEndpoint(server.URL), option.WithoutAuthentication()}
+	t.Setenv("GCP_PROJECT", "p")
+	event := WorkflowJobEvent{WorkflowJob: WorkflowJob{RunID: 7, ID: 42}, Repository: cloudRepository}
+	err := createRunnerVM(context.Background(), event, &RunnerLabels{})
+	if !errors.Is(err, errInsertUnknown) || gh.registrations != 0 || gh.runnerDeletes != 0 {
+		t.Fatalf("retry returned %v, registrations=%d, deletes=%d", err, gh.registrations, gh.runnerDeletes)
 	}
 }

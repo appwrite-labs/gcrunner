@@ -45,6 +45,7 @@ type github struct {
 	runConclusion   string
 	headRepository  string
 	runLookupStatus int
+	firstRunMissing bool
 	runLookups      int
 	jobStatus       string
 	rerunStatus     int
@@ -59,6 +60,8 @@ type github struct {
 	tokenRelease    chan struct{}
 	tokens          atomic.Int32
 	// registrationWait is the Retry-After of a secondary rate limit on runner registration.
+	registered       bool
+	runnerDeletes    int
 	registrationWait string
 	registrations    int
 }
@@ -88,6 +91,9 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 			conclusion = "failure"
 		}
 		g.runLookups++
+		if g.firstRunMissing && g.runLookups == 1 {
+			return answer(http.StatusNotFound, `{}`)
+		}
 		if g.runLookupStatus != 0 {
 			return answer(g.runLookupStatus, `{"message": "Server Error"}`)
 		}
@@ -110,7 +116,13 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 			return limited, nil
 		}
 		return answer(http.StatusCreated, `{"encoded_jit_config": "jit"}`)
+	case strings.HasSuffix(req.URL.Path, "/actions/runners/91") && req.Method == http.MethodDelete:
+		g.runnerDeletes++
+		return answer(http.StatusNoContent, "")
 	case strings.HasSuffix(req.URL.Path, "/actions/runners"):
+		if g.registered {
+			return answer(http.StatusOK, `{"runners":[{"id":91,"busy":false}]}`)
+		}
 		return answer(http.StatusOK, `{"runners": []}`)
 	case req.URL.Path == "/repos/appwrite-labs/cloud/check-runs":
 		var check map[string]any

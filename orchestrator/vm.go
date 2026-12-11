@@ -190,7 +190,7 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
 	createErr := createRunnerInstance(ctx, labels, instanceName, jitConfig, owner, repo)
-	if createErr != nil {
+	if createErr != nil && ctx.Err() == nil && !errors.Is(createErr, errInsertUnknown) {
 		if err := removeIdleRunner(ctx, owner, repo, instanceName); err != nil {
 			log.Printf("Could not remove runner registration %s after failed VM creation: %v", instanceName, err)
 		}
@@ -240,6 +240,9 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 	var outOfQuota []string
 	unmatched := 0
 	for _, zone := range zones {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Resolve machine type per zone if not exact
 		machineType := labels.Machine
 		if labels.MachineMode != machineModeExact {
@@ -264,6 +267,9 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 			return nil
 		}
 
+		if ctx.Err() != nil || errors.Is(err, errInsertUnknown) {
+			return fmt.Errorf("create VM %s in %s: %w", instanceName, zone, err)
+		}
 		kind := classifyInsertError(err)
 		recordVMCreate(ctx, zone, machineType, labels.Spot, kind.outcome())
 		switch kind {
@@ -341,8 +347,10 @@ func rotate(zones []string, offset int) []string {
 // can be exercised without GCE.
 var insertInstance = createInstance
 
+var errInsertUnknown = errors.New("VM insert outcome unknown")
+
 func createInstance(ctx context.Context, zone string, instance *computepb.Instance) error {
-	client, err := compute.NewInstancesRESTClient(ctx)
+	client, err := compute.NewInstancesRESTClient(ctx, computeOptions...)
 	if err != nil {
 		return fmt.Errorf("create compute client: %w", err)
 	}
@@ -354,11 +362,23 @@ func createInstance(ctx context.Context, zone string, instance *computepb.Instan
 		InstanceResource: instance,
 	})
 	if err != nil {
+		// If the POST lost its response, Compute may already have the request.
+		var apiErr *googleapi.Error
+		if !errors.As(err, &apiErr) || apiErr.Code >= 500 || apiErr.Code == http.StatusRequestTimeout {
+			return fmt.Errorf("%w: %w", errInsertUnknown, err)
+		}
 		return err
 	}
 
-	// Wait for the operation to complete
-	return op.Wait(ctx)
+	if err := op.Wait(ctx); err != nil {
+		// A polling failure says nothing about whether Compute created the VM.
+		// Only a terminal operation with a provider error permits zone fallback.
+		if !op.Done() || op.Proto().GetError() == nil && op.Proto().GetHttpErrorStatusCode() < 400 {
+			return fmt.Errorf("%w: operation %s: %w", errInsertUnknown, op.Name(), err)
+		}
+		return err
+	}
+	return nil
 }
 
 // runnerInstance describes the VM for one job as Compute Engine will see it.
@@ -486,6 +506,33 @@ func findInstanceZone(ctx context.Context, name string) (string, error) {
 			if instance.GetName() == name {
 				// The scope key is "zones/<zone>".
 				return path.Base(scope.Key), nil
+			}
+		}
+	}
+}
+
+// checkRunnerInsert protects a JIT registration while its VM is not yet visible.
+func checkRunnerInsert(ctx context.Context, name string) error {
+	client, err := compute.NewGlobalOperationsRESTClient(ctx, computeOptions...)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	it := client.AggregatedList(ctx, &computepb.AggregatedListGlobalOperationsRequest{
+		Project: os.Getenv("GCP_PROJECT"),
+		Filter:  proto.String(`(operationType = "insert") AND (status != "DONE")`),
+	})
+	for {
+		scope, err := it.Next()
+		if err == iterator.Done {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check pending insert for %s: %w", name, err)
+		}
+		for _, op := range scope.Value.GetOperations() {
+			if strings.HasSuffix(op.GetTargetLink(), "/instances/"+name) {
+				return fmt.Errorf("%w: VM %s operation %s in %s is %s", errInsertUnknown, name, op.GetName(), scope.Key, op.GetStatus())
 			}
 		}
 	}

@@ -3,7 +3,6 @@ package function
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,7 +51,7 @@ func bootVM(t *testing.T, runner, clock string, refusals, failures int) []string
 		}
 	}
 
-	boot := exec.Command("bash", "-c", strings.ReplaceAll(script, "/home/runner", home))
+	boot := startupCommand(script, home)
 	boot.Dir = home
 	boot.Env = append(computeAPIEnvironment(t, host, home, refusals, failures), "TEST_RUNNER_STOPPED="+filepath.Join(home, "stopped"))
 	if out, err := boot.CombinedOutput(); err != nil {
