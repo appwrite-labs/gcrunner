@@ -72,7 +72,8 @@ func generateJITConfig(ctx context.Context, owner, repo, runnerName string, labe
 		respBody, _ := io.ReadAll(resp.Body)
 		refused := &githubError{Status: resp.StatusCode, Body: string(respBody)}
 		if wait, limited := secondaryLimit(resp, refused.Body); limited {
-			registrationPause.Store(time.Now().Add(wait).UnixNano())
+			log.Printf("GitHub refused runner registration %s: status=%d Retry-After=%q wait=%s", runnerName, resp.StatusCode, resp.Header.Get("Retry-After"), wait)
+			wait = extendRegistrationPause(time.Now().Add(wait))
 			return "", errors.Join(&rateLimitError{Wait: wait}, refused)
 		}
 		return "", refused
@@ -348,6 +349,19 @@ func registrationWait() time.Duration {
 	return time.Until(time.Unix(0, registrationPause.Load()))
 }
 
+// Concurrent responses may extend a pause but must never shorten it.
+func extendRegistrationPause(until time.Time) time.Duration {
+	for {
+		current := registrationPause.Load()
+		if current >= until.UnixNano() {
+			return time.Until(time.Unix(0, current))
+		}
+		if registrationPause.CompareAndSwap(current, until.UnixNano()) {
+			return time.Until(until)
+		}
+	}
+}
+
 // secondaryLimit reports whether resp is a secondary rate limit, and how long to stay away.
 func secondaryLimit(resp *http.Response, body string) (time.Duration, bool) {
 	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
@@ -427,6 +441,18 @@ func removeIdleRunner(ctx context.Context, owner, repo, name string) error {
 	}
 	if runner.Busy {
 		return fmt.Errorf("runner %s is busy", name)
+	}
+	// An accepted insert can still be building the VM on a previous task.
+	// Check operations first, then the instance in case the insert just finished.
+	if err := checkRunnerInsert(ctx, name); err != nil {
+		return err
+	}
+	zone, err := findInstanceZone(ctx, name)
+	if err != nil {
+		return err
+	}
+	if zone != "" {
+		return fmt.Errorf("VM %s now exists in %s, keeping its registration", name, zone)
 	}
 	installationToken, err := getInstallationToken(ctx, owner)
 	if err != nil {
@@ -575,12 +601,18 @@ func lookupRunSource(ctx context.Context, event WorkflowJobEvent) (string, error
 	// Shared by every job of the run waiting on it, so it must outlive the
 	// first job's request.
 	fetchCtx := context.WithoutCancel(ctx)
-	source, err, _ := c.group.Do(key, func() (any, error) {
+	result := c.group.DoChan(key, func() (any, error) {
 		installationToken, err := getInstallationToken(fetchCtx, owner)
 		if err != nil {
 			return "", fmt.Errorf("get installation token: %w", err)
 		}
 		run, err := fetchRun(fetchCtx, owner, repo, runID, installationToken)
+		var lookupErr *githubError
+		if errors.As(err, &lookupErr) && lookupErr.Status == http.StatusNotFound {
+			// A fresh run can be invisible briefly. Share one retry among its jobs.
+			time.Sleep(5 * time.Second)
+			run, err = fetchRun(fetchCtx, owner, repo, runID, installationToken)
+		}
 		if err != nil {
 			return "", fmt.Errorf("look up run %d: %w", runID, err)
 		}
@@ -599,10 +631,15 @@ func lookupRunSource(ctx context.Context, event WorkflowJobEvent) (string, error
 		c.mu.Unlock()
 		return source, nil
 	})
-	if err != nil {
-		return "", err
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(string), nil
 	}
-	return source.(string), nil
 }
 
 const (

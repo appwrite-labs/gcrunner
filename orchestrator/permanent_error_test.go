@@ -143,3 +143,14 @@ func TestARateLimitedRegistrationIsNotRepeatedBeforeItsWait(t *testing.T) {
 		}
 	}
 }
+
+func TestShorterResponseHonorsExistingRegistrationPause(t *testing.T) {
+	registrationPause.Store(0)
+	t.Cleanup(func() { registrationPause.Store(0) })
+	long := time.Now().Add(4 * time.Minute)
+	extendRegistrationPause(long)
+	wait := extendRegistrationPause(time.Now().Add(time.Minute))
+	if registrationPause.Load() != long.UnixNano() || wait.Round(time.Minute) != 4*time.Minute {
+		t.Fatalf("pause=%d wait=%s, want original deadline and remaining wait", registrationPause.Load(), wait)
+	}
+}
