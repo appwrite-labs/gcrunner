@@ -414,3 +414,41 @@ func TestRetryPreservesRegistrationWhileInsertIsRunning(t *testing.T) {
 		t.Fatalf("retry returned %v, registrations=%d, deletes=%d", err, gh.registrations, gh.runnerDeletes)
 	}
 }
+
+func TestComputeStockoutPermitsZoneFallback(t *testing.T) {
+	for _, test := range []struct {
+		name, reason     string
+		direct, fallback bool
+	}{
+		{"operation reports capacity before DONE", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS", false, true},
+		{"insert returns capacity rejection", "zoneResourcePoolExhausted", true, true},
+		{"insert returns generic unavailable", "backendError", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.direct {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprintf(w, `{"error":{"code":503,"message":"SERVICE UNAVAILABLE","errors":[{"reason":%q,"domain":"global"}]}}`, test.reason)
+					return
+				}
+				if r.Method == http.MethodPost {
+					fmt.Fprint(w, `{"name":"op-1","status":"PENDING"}`)
+					return
+				}
+				fmt.Fprintf(w, `{"name":"op-1","status":"RUNNING","httpErrorStatusCode":503,"error":{"errors":[{"code":%q}]}}`, test.reason)
+			}))
+			defer server.Close()
+			original := computeOptions
+			t.Cleanup(func() { computeOptions = original })
+			computeOptions = []option.ClientOption{option.WithEndpoint(server.URL), option.WithoutAuthentication()}
+			err := createInstance(context.Background(), "z", &computepb.Instance{Name: proto.String("vm")})
+			if err == nil || errors.Is(err, errInsertUnknown) == test.fallback {
+				t.Fatalf("incorrect insert classification: %v", err)
+			}
+			zones, _ := provision(t, map[string]error{"europe-west3-a": err})
+			if (len(zones) == 2) != test.fallback {
+				t.Fatalf("tried zones %v", zones)
+			}
+		})
+	}
+}
