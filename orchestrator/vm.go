@@ -349,6 +349,17 @@ var insertInstance = createInstance
 
 var errInsertUnknown = errors.New("VM insert outcome unknown")
 
+// Compute can report a definite capacity rejection before the operation status
+// changes to DONE. The REST API uses camel case for synchronous error reasons.
+func capacityRejected(reason string) bool {
+	switch reason {
+	case "ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS", "QUOTA_EXCEEDED",
+		"zoneResourcePoolExhausted", "zoneResourcePoolExhaustedWithDetails", "quotaExceeded", "stockout":
+		return true
+	}
+	return false
+}
+
 func createInstance(ctx context.Context, zone string, instance *computepb.Instance) error {
 	client, err := compute.NewInstancesRESTClient(ctx, computeOptions...)
 	if err != nil {
@@ -364,7 +375,14 @@ func createInstance(ctx context.Context, zone string, instance *computepb.Instan
 	if err != nil {
 		// If the POST lost its response, Compute may already have the request.
 		var apiErr *googleapi.Error
-		if !errors.As(err, &apiErr) || apiErr.Code >= 500 || apiErr.Code == http.StatusRequestTimeout {
+		if errors.As(err, &apiErr) {
+			for _, detail := range apiErr.Errors {
+				if capacityRejected(detail.Reason) {
+					return err
+				}
+			}
+		}
+		if apiErr == nil || apiErr.Code >= 500 || apiErr.Code == http.StatusRequestTimeout {
 			return fmt.Errorf("%w: %w", errInsertUnknown, err)
 		}
 		return err
@@ -372,7 +390,12 @@ func createInstance(ctx context.Context, zone string, instance *computepb.Instan
 
 	if err := op.Wait(ctx); err != nil {
 		// A polling failure says nothing about whether Compute created the VM.
-		// Only a terminal operation with a provider error permits zone fallback.
+		// Inspect the operation result separately from failures to read it.
+		for _, detail := range op.Proto().GetError().GetErrors() {
+			if capacityRejected(detail.GetCode()) {
+				return err
+			}
+		}
 		if !op.Done() || op.Proto().GetError() == nil && op.Proto().GetHttpErrorStatusCode() < 400 {
 			return fmt.Errorf("%w: operation %s: %w", errInsertUnknown, op.Name(), err)
 		}
