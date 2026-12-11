@@ -612,6 +612,9 @@ func lookupRunSource(ctx context.Context, event WorkflowJobEvent) (string, error
 			// A fresh run can be invisible briefly. Share one retry among its jobs.
 			time.Sleep(5 * time.Second)
 			run, err = fetchRun(fetchCtx, owner, repo, runID, installationToken)
+			if err == nil {
+				log.Printf("Run %s/%s#%d became visible after initial 404", owner, repo, runID)
+			}
 		}
 		if err != nil {
 			return "", fmt.Errorf("look up run %d: %w", runID, err)

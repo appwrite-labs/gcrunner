@@ -19,6 +19,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Keep the runner image's environment inside the fixture. The CI host's
+// /etc/environment can replace PATH and bypass the fake VM services.
+func startupCommand(script, home string) *exec.Cmd {
+	paths := strings.NewReplacer("/home/runner", home, "/etc/environment", filepath.Join(home, "environment"))
+	return exec.Command("bash", "-c", paths.Replace(script))
+}
+
 // startVM creates a VM for a job and boots it: the startup script handed to
 // the zone that accepted the VM runs for real in a scratch runner home, with
 // only the commands that need a GCE VM stubbed (metadata curl, sudo to the
@@ -54,7 +61,7 @@ func startVM(t *testing.T, zones string, fail map[string]error, home string) {
 
 	// Execute the full production startup, including Docker setup. Only the
 	// external host services are substituted; no production block is removed.
-	boot := exec.Command("bash", "-c", strings.ReplaceAll(script, "/home/runner", home))
+	boot := startupCommand(script, home)
 	boot.Dir = home
 	boot.Env = append(computeAPIEnvironment(t, host, home, 0, 0), "TEST_RUNNER_OBSERVED_MTU="+observedMTU)
 	if out, err := boot.CombinedOutput(); err != nil {
