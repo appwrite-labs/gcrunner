@@ -26,6 +26,10 @@ import (
 //go:embed docker-network.sh
 var dockerNetworkScript string
 
+// listenTimeoutSeconds is how long a runner waits for its job before the VM
+// deletes itself.
+const listenTimeoutSeconds = 600
+
 const startupScriptTemplate = `#!/bin/bash
 set -euo pipefail
 
@@ -108,7 +112,7 @@ job_assigned() {
   grep -q "Running job" /home/runner/runner.log 2>/dev/null || ls _diag/Worker_* >/dev/null 2>&1
 }
 (
-  sleep 600
+  sleep %d
   job_assigned || pkill -INT -u runner -f Runner.Listener
 ) >/dev/null 2>&1 &
 
@@ -207,6 +211,10 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 // error when at least one zone was out of quota, which leaves Cloud Tasks to
 // retry once capacity frees.
 func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceName, jitConfig, owner, repo string) error {
+	return createRunnerInstanceWithOptions(ctx, labels, instanceName, jitConfig, owner, repo, vmCreateOptions{})
+}
+
+func createRunnerInstanceWithOptions(ctx context.Context, labels *RunnerLabels, instanceName, jitConfig, owner, repo string, opts vmCreateOptions) error {
 	repoFullName := owner + "/" + repo
 	cacheBucket := os.Getenv("GCRUNNER_CACHE_BUCKET")
 
@@ -259,8 +267,21 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 			machineType = resolved
 		}
 
-		startupScript := fmt.Sprintf(startupScriptTemplate, cacheBucket, owner, repo, dockerNetworkScript, registryScript(zone))
-		err := insertInstance(ctx, zone, runnerInstance(instanceName, zone, machineType, labels, startupScript, jitConfig))
+		listen := listenTimeoutSeconds
+		if opts.idleTimeoutSeconds > 0 {
+			listen = opts.idleTimeoutSeconds
+		}
+		startupScript := fmt.Sprintf(startupScriptTemplate, cacheBucket, owner, repo, dockerNetworkScript, registryScript(zone), listen)
+		instance := runnerInstance(instanceName, zone, machineType, labels, startupScript, jitConfig)
+		for k, v := range opts.extraLabels {
+			instance.Labels[k] = v
+		}
+		if opts.maxRunDuration > 0 && instance.Scheduling != nil {
+			instance.Scheduling.MaxRunDuration = &computepb.Duration{
+				Seconds: proto.Int64(int64(opts.maxRunDuration.Seconds())),
+			}
+		}
+		err := insertInstance(ctx, zone, instance)
 		if err == nil {
 			recordVMCreate(ctx, zone, machineType, labels.Spot, outcomeCreated)
 			log.Printf("Created VM %s in %s (type=%s) for %s", instanceName, zone, machineType, repoFullName)

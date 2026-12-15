@@ -394,7 +394,8 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Counted here rather than in the task, which Cloud Tasks may run many
 	// times for one job.
-	if parseJobLabels(payload.WorkflowJob.Labels) != nil {
+	job := parseJobLabels(payload.WorkflowJob.Labels)
+	if job != nil {
 		recordJob(ctx, payload)
 		defer flushMetrics(ctx)
 	}
@@ -405,8 +406,16 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		taskPath = "/task/queued"
 	case "completed":
 		taskPath = "/task/completed"
+	case "in_progress":
+		if isPooledJob(job) && warmStandbyEnabled(warmPoolNow()) {
+			if err := enqueueStandby(ctx, body, job); err != nil {
+				log.Printf("WARN enqueuing standby check for job %d: %v", payload.WorkflowJob.ID, err)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "ok")
+		return
 	default:
-		// in_progress only feeds the metrics above.
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "ok")
 		return
@@ -496,6 +505,8 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 		err = handleQueued(ctx, payload)
 	case "/task/completed":
 		err = handleCompleted(ctx, payload)
+	case standbyPath:
+		err = handleStandby(ctx, payload)
 	case rerunPath:
 		err = handleRerun(ctx, payload)
 	case checkPath:
@@ -580,6 +591,9 @@ func provisionJob(ctx context.Context, event WorkflowJobEvent) (*RunnerLabels, e
 		return nil, nil
 	}
 	if left, err := leftQueue(ctx, event); err != nil || left {
+		return nil, err
+	}
+	if handled, err := standbyHandledJob(ctx, event, job); err != nil || handled {
 		return nil, err
 	}
 

@@ -63,6 +63,18 @@ resource "google_cloud_run_v2_service" "webhook" {
         value = var.image_project
       }
       env {
+        name  = "GCRUNNER_WARM_STANDBY_TTL"
+        value = var.warm_standby_ttl
+      }
+      env {
+        name  = "GCRUNNER_WARM_STANDBY_WINDOW"
+        value = var.warm_standby_window
+      }
+      env {
+        name  = "GCRUNNER_WARM_STANDBY_MAX"
+        value = tostring(var.warm_standby_max)
+      }
+      env {
         name  = "CLOUD_TASKS_QUEUE"
         value = google_cloud_tasks_queue.webhook.id
       }
