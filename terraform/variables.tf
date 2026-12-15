@@ -9,6 +9,20 @@ variable "zones" {
   default     = []
 }
 
+variable "runner_labels" {
+  description = "Extra labels set on every runner VM and its boot disk, for example to attribute their cost in billing reports; gcrunner=true is always set"
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for k, v in var.runner_labels :
+      can(regex("^[a-z][a-z0-9_-]{0,62}$", k)) && can(regex("^[a-z0-9_-]{0,63}$", v)) && k != "gcrunner"
+    ])
+    error_message = "runner_labels keys must start with a lowercase letter, and keys and values may use only lowercase letters, digits, - and _ (at most 63 characters); gcrunner is reserved."
+  }
+}
+
 variable "region" {
   description = "GCP region"
   type        = string
