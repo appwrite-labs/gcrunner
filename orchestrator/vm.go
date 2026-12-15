@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -168,20 +169,25 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 
 	// An earlier attempt can have created the VM and still returned an error.
 	// That VM is booting with the JIT config from that attempt, so leave both
-	// it and its registration alone.
-	zone, err := findInstanceZone(ctx, instanceName)
-	if err != nil {
-		return err
-	}
-	if zone != "" {
-		log.Printf("VM %s already exists in %s, leaving the earlier attempt to run the job", instanceName, zone)
-		return nil
-	}
+	// it and its registration alone. A queued task's first attempt has no earlier
+	// attempt, so it skips the project-wide VM search and the runner lookup.
+	// Should another task have run for the job, GitHub refuses the second
+	// registration under the same name and the retry does these checks.
+	if !firstTaskAttempt(ctx) {
+		zone, err := findInstanceZone(ctx, instanceName)
+		if err != nil {
+			return err
+		}
+		if zone != "" {
+			log.Printf("VM %s already exists in %s, leaving the earlier attempt to run the job", instanceName, zone)
+			return nil
+		}
 
-	// No VM, so any registration left behind belongs to an attempt that never
-	// reached one. GitHub refuses a second registration under the same name.
-	if err := removeIdleRunner(ctx, owner, repo, instanceName); err != nil {
-		return fmt.Errorf("remove stale runner %s: %w", instanceName, err)
+		// No VM, so any registration left behind belongs to an attempt that never
+		// reached one. GitHub refuses a second registration under the same name.
+		if err := removeIdleRunner(ctx, owner, repo, instanceName); err != nil {
+			return fmt.Errorf("remove stale runner %s: %w", instanceName, err)
+		}
 	}
 
 	// Generate JIT config (replaces registration token + config.sh)
@@ -738,4 +744,22 @@ func classifyInsertError(err error) insertErrorKind {
 		return insertErrorNoMachineType
 	}
 	return insertErrorRetryable
+}
+
+type taskRetryKey struct{}
+
+// withTaskRetry records Cloud Tasks' X-CloudTasks-TaskRetryCount on ctx.
+func withTaskRetry(ctx context.Context, header string) context.Context {
+	n, err := strconv.Atoi(strings.TrimSpace(header))
+	if err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, taskRetryKey{}, n)
+}
+
+// firstTaskAttempt reports whether ctx belongs to a queued task's first
+// attempt. A context without the count, such as a check's, is not.
+func firstTaskAttempt(ctx context.Context) bool {
+	n, ok := ctx.Value(taskRetryKey{}).(int)
+	return ok && n == 0
 }
