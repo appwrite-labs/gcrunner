@@ -566,12 +566,17 @@ const preemptedOperation = "compute.instances.preempted"
 // computeOptions let tests point the lookup clients at a server of their own.
 var computeOptions []option.ClientOption
 
-// instancePreempted reports whether Compute Engine preempted this VM between
-// the two times. The VM is gone by then, so its zone is unknown, the whole
-// project is searched, and since the API filter matches a target only by its
-// full zonal URL the instance is picked out by name here. The window keeps a
-// preemption of an idle VM from passing off its job's real failure as one.
-func instancePreempted(ctx context.Context, name string, from, until time.Time) (bool, error) {
+// jobsPreempted checks every VM in one project-wide scan. The VMs are
+// gone, so their zones are unknown. Only a preemption during that job's
+// own execution counts, never one while its runner was idle.
+func jobsPreempted(ctx context.Context, jobs []WorkflowJob) (bool, error) {
+	pending := make(map[string]WorkflowJob, len(jobs))
+	for _, job := range jobs {
+		if _, duplicate := pending[job.RunnerName]; duplicate {
+			return false, nil
+		}
+		pending[job.RunnerName] = job
+	}
 	client, err := compute.NewGlobalOperationsRESTClient(ctx, computeOptions...)
 	if err != nil {
 		return false, fmt.Errorf("create compute client: %w", err)
@@ -588,18 +593,22 @@ func instancePreempted(ctx context.Context, name string, from, until time.Time) 
 			return false, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("list operations for VM %s: %w", name, err)
+			return false, fmt.Errorf("list preemptions: %w", err)
 		}
 		for _, operation := range scope.Value.GetOperations() {
-			if path.Base(operation.GetTargetLink()) != name {
+			job, ok := pending[path.Base(operation.GetTargetLink())]
+			if !ok {
 				continue
 			}
 			at, err := time.Parse(time.RFC3339Nano, operation.GetInsertTime())
 			if err != nil {
 				return false, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
 			}
-			if !at.Before(from) && !at.After(until) {
-				return true, nil
+			if !at.Before(job.StartedAt) && !at.After(job.CompletedAt) {
+				delete(pending, job.RunnerName)
+				if len(pending) == 0 {
+					return true, nil
+				}
 			}
 		}
 	}
