@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -658,27 +659,89 @@ const (
 
 // jobStatus returns the job's status as GitHub reports it.
 func jobStatus(ctx context.Context, owner, repo string, jobID int64) (string, error) {
+	status, _, err := jobAssignment(ctx, owner, repo, jobID)
+	return status, err
+}
+
+// jobAssignment returns the job's status and the id of the runner GitHub
+// assigned it, 0 when none has been.
+func jobAssignment(ctx context.Context, owner, repo string, jobID int64) (string, int64, error) {
 	installationToken, err := getInstallationToken(ctx, owner)
 	if err != nil {
-		return "", fmt.Errorf("get installation token: %w", err)
+		return "", 0, fmt.Errorf("get installation token: %w", err)
 	}
 	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/jobs/%d", owner, repo, jobID)
 	resp, err := githubRequest(ctx, "GET", endpoint, installationToken)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		return "", &githubError{Status: resp.StatusCode, Body: string(respBody)}
+		return "", 0, &githubError{Status: resp.StatusCode, Body: string(respBody)}
 	}
 	var job struct {
-		Status string `json:"status"`
+		Status   string `json:"status"`
+		RunnerID *int64 `json:"runner_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
-		return "", fmt.Errorf("decode job %d: %w", jobID, err)
+		return "", 0, fmt.Errorf("decode job %d: %w", jobID, err)
 	}
-	return job.Status, nil
+	if job.RunnerID == nil {
+		return job.Status, 0, nil
+	}
+	return job.Status, *job.RunnerID, nil
+}
+
+// idleRunnerWithLabels reports whether an online runner that is not busy
+// carries every one of the labels, so GitHub can still hand it a job asking for them.
+func idleRunnerWithLabels(ctx context.Context, owner, repo string, labels []string) (bool, error) {
+	installationToken, err := getInstallationToken(ctx, owner)
+	if err != nil {
+		return false, fmt.Errorf("get installation token: %w", err)
+	}
+	const perPage = 100
+	for page := 1; ; page++ {
+		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runners?per_page=%d&page=%d", owner, repo, perPage, page)
+		resp, err := githubRequest(ctx, "GET", endpoint, installationToken)
+		if err != nil {
+			return false, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			respBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return false, &githubError{Status: resp.StatusCode, Body: string(respBody)}
+		}
+		var result struct {
+			Runners []struct {
+				Status string `json:"status"`
+				Busy   bool   `json:"busy"`
+				Labels []struct {
+					Name string `json:"name"`
+				} `json:"labels"`
+			} `json:"runners"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil {
+			return false, fmt.Errorf("decode runners: %w", err)
+		}
+		for _, runner := range result.Runners {
+			if runner.Status != "online" || runner.Busy {
+				continue
+			}
+			names := map[string]bool{}
+			for _, label := range runner.Labels {
+				names[label.Name] = true
+			}
+			if !slices.ContainsFunc(labels, func(label string) bool { return !names[label] }) {
+				return true, nil
+			}
+		}
+		if len(result.Runners) < perPage {
+			return false, nil
+		}
+	}
 }
 
 // listedJob returns this job's execution as the run's latest jobs list it, or

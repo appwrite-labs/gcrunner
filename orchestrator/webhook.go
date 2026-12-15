@@ -643,12 +643,19 @@ type checkTask struct {
 	Runner      RunnerLabels `json:"gcrunner_runner"`
 	Provisioned int          `json:"gcrunner_provisioned"`
 	Step        int          `json:"gcrunner_step"`
+	// Gone records that the previous check also found the job queued with no VM.
+	Gone bool `json:"gcrunner_gone"`
 }
 
 // handleCheck replaces the runner of a job still queued after its VM is gone.
+// GitHub can report a job queued for a while after a runner took it, and
+// another VM of the run with the same labels can take it instead of its own,
+// so a missing VM alone does not show the job lost its runner: the job must
+// also be queued with no VM on two checks in a row, have no runner assigned,
+// and have no idle runner online that could still take it.
 func handleCheck(ctx context.Context, check checkTask) error {
 	owner, repo, id := check.Repository.Owner.Login, check.Repository.Name, check.WorkflowJob.ID
-	state, err := jobStatus(ctx, owner, repo, id)
+	state, runnerID, err := jobAssignment(ctx, owner, repo, id)
 	if err != nil {
 		return fmt.Errorf("check job %d: %w", id, err)
 	}
@@ -662,14 +669,25 @@ func handleCheck(ctx context.Context, check checkTask) error {
 	}
 	next := check
 	next.Step++
-	if zone == "" {
-		if check.Provisioned >= reprovisions {
-			log.Printf("Job %d: still queued after %d replacement runners, giving up", id, check.Provisioned)
-			return nil
-		}
-		next.Provisioned++
+	next.Gone = false
+	if zone != "" {
+		return scheduleCheck(ctx, next)
 	}
-	if err := scheduleCheck(ctx, next); err != nil || zone != "" {
+	if check.Provisioned >= reprovisions {
+		log.Printf("Job %d: still queued after %d replacement runners, giving up", id, check.Provisioned)
+		return nil
+	}
+	next.Gone = true
+	replace, err := needsNewRunner(ctx, check, runnerID)
+	if err != nil {
+		return err
+	}
+	if !replace {
+		return scheduleCheck(ctx, next)
+	}
+	next.Gone = false
+	next.Provisioned++
+	if err := scheduleCheck(ctx, next); err != nil {
 		return err
 	}
 	log.Printf("Job %d: still queued and VM %s is gone, replacing its runner", id, name)
@@ -678,6 +696,29 @@ func handleCheck(ctx context.Context, check checkTask) error {
 		return errors.Join(errPermanent, fmt.Errorf("replace runner of job %d: %w", id, err))
 	}
 	return nil
+}
+
+// needsNewRunner reports whether a job found queued with its VM gone has lost
+// its runner, rather than being picked up by another or reported late.
+func needsNewRunner(ctx context.Context, check checkTask, runnerID int64) (bool, error) {
+	id := check.WorkflowJob.ID
+	if !check.Gone {
+		log.Printf("Job %d: queued and its VM is gone, confirming on the next check", id)
+		return false, nil
+	}
+	if runnerID != 0 {
+		log.Printf("Job %d: reported queued but already assigned runner %d, not replacing", id, runnerID)
+		return false, nil
+	}
+	idle, err := idleRunner(ctx, check.Repository.Owner.Login, check.Repository.Name, check.WorkflowJob.Labels)
+	if err != nil {
+		return false, fmt.Errorf("list runners for job %d: %w", id, err)
+	}
+	if idle {
+		log.Printf("Job %d: an idle runner with its labels is online, not replacing", id)
+		return false, nil
+	}
+	return true, nil
 }
 
 // scheduleCheck schedules handleCheck for later. The name is fixed per step, so
@@ -699,6 +740,7 @@ func scheduleCheck(ctx context.Context, check checkTask) error {
 var (
 	provisionVM = createRunnerVM
 	findZone    = findInstanceZone
+	idleRunner  = idleRunnerWithLabels
 )
 
 // Indirected so tests that don't look at where a run comes from, or whether
