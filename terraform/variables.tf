@@ -91,3 +91,9 @@ variable "telemetry_environment" {
   type        = string
   default     = "production"
 }
+
+variable "viewers" {
+  description = "IAM members granted roles/viewer on the project, such as a monitoring tool's principal; Viewer reads configuration, metrics and logs but no secret values"
+  type        = list(string)
+  default     = []
+}
