@@ -21,6 +21,11 @@ variable "runner_labels" {
     ])
     error_message = "runner_labels keys must start with a lowercase letter, and keys and values may use only lowercase letters, digits, - and _ (at most 63 characters); gcrunner is reserved."
   }
+
+  validation {
+    condition     = length(var.runner_labels) <= 63
+    error_message = "runner_labels allows at most 63 entries: Compute Engine allows 64 labels per resource, and gcrunner=true is always added."
+  }
 }
 
 variable "region" {
