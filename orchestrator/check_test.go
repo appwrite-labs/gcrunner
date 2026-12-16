@@ -181,8 +181,11 @@ func TestAReplacementRunnerIgnoresConfigChangesSinceTheJobWasQueued(t *testing.T
 	r := newRecovery(t, deployConfig)
 	r.queue()
 	r.useConfig("runners:\n  build:\n    machine: n2d-standard-8\n")
-	if code, _ := r.next(); code != http.StatusOK {
-		t.Fatalf("status %d, want 200", code)
+	// The first check only records that the VM is gone; the second replaces it.
+	for range 2 {
+		if code, _ := r.next(); code != http.StatusOK {
+			t.Fatalf("status %d, want 200", code)
+		}
 	}
 	if len(r.runners) != 2 || r.runners[1] != r.runners[0] || r.github.cancels != 0 {
 		t.Errorf("runners %+v and %d cancels, want the queued runner twice and no cancel", r.runners, r.github.cancels)
@@ -207,5 +210,68 @@ func TestAQueuedTaskCreatesNoVMForAJobThatLeftTheQueue(t *testing.T) {
 		if len(r.runners) != c.runners || len(r.pending) != c.runners {
 			t.Errorf("%s: %d runners and %d checks pending, want %d of each", name, len(r.runners), len(r.pending), c.runners)
 		}
+	}
+}
+
+func TestAGoneVMIsReplacedOnlyOnTheSecondCheckThatFindsItGone(t *testing.T) {
+	r := newRecovery(t, deployConfig)
+	r.queue()
+	if code, _ := r.next(); code != http.StatusOK || len(r.runners) != 1 || len(r.pending) != 1 {
+		t.Fatalf("first check: status %d, %d runners and %d checks pending, want 200, 1 and 1", code, len(r.runners), len(r.pending))
+	}
+	if code, _ := r.next(); code != http.StatusOK || len(r.runners) != 2 {
+		t.Fatalf("second check: status %d and %d runners, want 200 and 2", code, len(r.runners))
+	}
+}
+
+func TestAVMThatReappearsResetsTheConfirmation(t *testing.T) {
+	r := newRecovery(t, deployConfig)
+	r.queue()
+	r.next() // gone once
+	r.zone = "us-east1-b"
+	r.next() // back
+	r.zone = ""
+	r.next() // gone once again
+	if len(r.runners) != 1 {
+		t.Errorf("%d runners, want only the first: the VM was not gone on two checks in a row", len(r.runners))
+	}
+	r.next()
+	if len(r.runners) != 2 {
+		t.Errorf("%d runners, want a replacement after two checks in a row", len(r.runners))
+	}
+}
+
+func TestAQueuedJobThatAnotherRunnerCanTakeIsNotReplaced(t *testing.T) {
+	for name, set := range map[string]func(*github){
+		"GitHub already assigned it a runner": func(g *github) { g.jobRunnerID = 91 },
+		"an idle runner with its labels is online": func(g *github) {
+			g.idleLabels = []string{"self-hosted", "gcrunner=7/runner=deploy"}
+		},
+		"an idle runner with its labels in other case is online": func(g *github) {
+			g.idleLabels = []string{"Self-Hosted", "GCRUNNER=7/runner=Deploy"}
+		},
+	} {
+		r := newRecovery(t, deployConfig)
+		r.queue()
+		set(r.github)
+		for range 4 {
+			if code, _ := r.next(); code != http.StatusOK {
+				t.Fatalf("%s: status %d, want 200", name, code)
+			}
+		}
+		if len(r.runners) != 1 || len(r.pending) != 1 {
+			t.Errorf("%s: %d runners and %d checks pending, want 1 runner and still checking", name, len(r.runners), len(r.pending))
+		}
+	}
+}
+
+func TestAnIdleRunnerWithOtherLabelsDoesNotBlockAReplacement(t *testing.T) {
+	r := newRecovery(t, deployConfig)
+	r.github.idleLabels = []string{"self-hosted", "gcrunner=7/runner=build"}
+	r.queue()
+	r.next()
+	r.next()
+	if len(r.runners) != 2 {
+		t.Errorf("%d runners, want a replacement", len(r.runners))
 	}
 }

@@ -48,17 +48,20 @@ type github struct {
 	firstRunMissing bool
 	runLookups      int
 	jobStatus       string
-	rerunStatus     int
-	checkStatus     int
-	latest          []WorkflowJob
-	reruns          int
-	rerunIDs        []string
-	cancels         int
-	checks          []map[string]any
-	tokenExpiry     time.Time
-	tokenStatus     int
-	tokenRelease    chan struct{}
-	tokens          atomic.Int32
+	jobRunnerID     int64
+	// idleLabels, when set, lists an online runner that is not busy with these labels.
+	idleLabels   []string
+	rerunStatus  int
+	checkStatus  int
+	latest       []WorkflowJob
+	reruns       int
+	rerunIDs     []string
+	cancels      int
+	checks       []map[string]any
+	tokenExpiry  time.Time
+	tokenStatus  int
+	tokenRelease chan struct{}
+	tokens       atomic.Int32
 	// registrationWait is the Retry-After of a secondary rate limit on runner registration.
 	registered       bool
 	runnerDeletes    int
@@ -103,7 +106,11 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return answer(http.StatusOK, fmt.Sprintf(`{"status": %q, "conclusion": %q, "head_repository": %s}`, status, conclusion, head))
 	case req.URL.Path == "/repos/appwrite-labs/cloud/actions/jobs/42":
-		return answer(http.StatusOK, fmt.Sprintf(`{"status": %q}`, g.jobStatus))
+		runner := "null"
+		if g.jobRunnerID != 0 {
+			runner = strconv.FormatInt(g.jobRunnerID, 10)
+		}
+		return answer(http.StatusOK, fmt.Sprintf(`{"status": %q, "runner_id": %s}`, g.jobStatus, runner))
 	case strings.HasPrefix(req.URL.Path, "/repos/appwrite-labs/cloud/actions/jobs/") && strings.HasSuffix(req.URL.Path, "/rerun"):
 		g.reruns++
 		g.rerunIDs = append(g.rerunIDs, strings.Split(req.URL.Path, "/")[6])
@@ -120,6 +127,17 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 		g.runnerDeletes++
 		return answer(http.StatusNoContent, "")
 	case strings.HasSuffix(req.URL.Path, "/actions/runners"):
+		if g.idleLabels != nil {
+			var named []map[string]string
+			for _, label := range g.idleLabels {
+				named = append(named, map[string]string{"name": label})
+			}
+			labels, err := json.Marshal(named)
+			if err != nil {
+				return nil, err
+			}
+			return answer(http.StatusOK, fmt.Sprintf(`{"runners":[{"id":92,"status":"online","busy":false,"labels":%s}]}`, labels))
+		}
 		if g.registered {
 			return answer(http.StatusOK, `{"runners":[{"id":91,"busy":false}]}`)
 		}
