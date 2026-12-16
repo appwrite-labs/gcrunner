@@ -730,11 +730,12 @@ func idleRunnerWithLabels(ctx context.Context, owner, repo string, labels []stri
 			if runner.Status != "online" || runner.Busy {
 				continue
 			}
+			// GitHub matches runner labels without regard to case.
 			names := map[string]bool{}
 			for _, label := range runner.Labels {
-				names[label.Name] = true
+				names[strings.ToLower(label.Name)] = true
 			}
-			if !slices.ContainsFunc(labels, func(label string) bool { return !names[label] }) {
+			if !slices.ContainsFunc(labels, func(label string) bool { return !names[strings.ToLower(label)] }) {
 				return true, nil
 			}
 		}

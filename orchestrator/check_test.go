@@ -247,6 +247,9 @@ func TestAQueuedJobThatAnotherRunnerCanTakeIsNotReplaced(t *testing.T) {
 		"an idle runner with its labels is online": func(g *github) {
 			g.idleLabels = []string{"self-hosted", "gcrunner=7/runner=deploy"}
 		},
+		"an idle runner with its labels in other case is online": func(g *github) {
+			g.idleLabels = []string{"Self-Hosted", "GCRUNNER=7/runner=Deploy"}
+		},
 	} {
 		r := newRecovery(t, deployConfig)
 		r.queue()
