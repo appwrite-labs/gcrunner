@@ -814,7 +814,7 @@ func deferRerun(ctx context.Context, event WorkflowJobEvent) error {
 // on the instance is the only trace, and a real failure never produces one.
 func rerunIfPreempted(ctx context.Context, event WorkflowJobEvent, instanceName string) error {
 	job := event.WorkflowJob
-	preempted, err := instancePreempted(ctx, instanceName, job.StartedAt, job.CompletedAt)
+	preempted, err := jobsPreempted(ctx, []WorkflowJob{job})
 	if err != nil {
 		return fmt.Errorf("check preemption of %s: %w", instanceName, err)
 	}

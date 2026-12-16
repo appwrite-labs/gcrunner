@@ -490,7 +490,7 @@ func rerunWorkflowJob(ctx context.Context, owner, repo string, job WorkflowJob) 
 	if err != nil {
 		return fmt.Errorf("get installation token: %w", err)
 	}
-	current, err := listedJob(ctx, owner, repo, job, installationToken)
+	current, jobs, err := listedJob(ctx, owner, repo, job, installationToken)
 	if err != nil {
 		return err
 	}
@@ -508,7 +508,8 @@ func rerunWorkflowJob(ctx context.Context, owner, repo string, job WorkflowJob) 
 	if err != nil {
 		return err
 	}
-	if run.Status != runStatusCompleted {
+	// A sibling may have started a new attempt while we paged through the jobs.
+	if run.Status != runStatusCompleted || run.RunAttempt > current.RunAttempt {
 		return errRunBusy
 	}
 	// A newer push or a person cancelled the run; rerunning it would undo that.
@@ -517,6 +518,9 @@ func rerunWorkflowJob(ctx context.Context, owner, repo string, job WorkflowJob) 
 		return nil
 	}
 	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/jobs/%d/rerun", owner, repo, current.ID)
+	if run.Conclusion == conclusionFailure && batchPreemptions(ctx, current, jobs) {
+		endpoint = fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs/%d/rerun-failed-jobs", owner, repo, job.RunID)
+	}
 	resp, err := githubRequest(ctx, "POST", endpoint, installationToken)
 	if err != nil {
 		return err
@@ -527,7 +531,7 @@ func rerunWorkflowJob(ctx context.Context, owner, repo string, job WorkflowJob) 
 	}
 	respBody, _ := io.ReadAll(resp.Body)
 	refused := &githubError{Status: resp.StatusCode, Body: string(respBody)}
-	current, err = listedJob(ctx, owner, repo, job, installationToken)
+	current, _, err = listedJob(ctx, owner, repo, job, installationToken)
 	if err != nil {
 		return errors.Join(refused, err)
 	}
@@ -539,6 +543,7 @@ func rerunWorkflowJob(ctx context.Context, owner, repo string, job WorkflowJob) 
 }
 
 type workflowRun struct {
+	RunAttempt int    `json:"run_attempt"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	// HeadRepository is the repository the run's code and workflow come
@@ -681,24 +686,61 @@ func jobStatus(ctx context.Context, owner, repo string, jobID int64) (string, er
 	return job.Status, nil
 }
 
-// listedJob returns this job's execution as the run's latest jobs list it, or
-// nil once a rerun has replaced it. A rerun of one job copies
+// A single-job rerun carries every other failure into the next attempt.
+// Spend one attempt on the whole group only if every other failure also
+// has a matching preemption. The triggering execution was already verified.
+func batchPreemptions(ctx context.Context, current *WorkflowJob, jobs []WorkflowJob) bool {
+	if current.Conclusion != conclusionFailure {
+		return false
+	}
+	var siblings []WorkflowJob
+	for _, j := range jobs {
+		if j.ID == current.ID {
+			continue
+		}
+		switch j.Conclusion {
+		case "success", "skipped", "neutral":
+			continue
+		case conclusionFailure:
+			if j.RunAttempt != current.RunAttempt || !strings.HasPrefix(j.RunnerName, "gcrunner-") || j.StartedAt.IsZero() || j.CompletedAt.IsZero() {
+				return false
+			}
+			siblings = append(siblings, j)
+		default:
+			return false
+		}
+	}
+	if len(siblings) == 0 {
+		return false
+	}
+	ok, err := jobsPreempted(ctx, siblings)
+	if err != nil {
+		log.Printf("Job %d: cannot verify sibling preemptions, rerunning individually: %v", current.ID, err)
+		return false
+	}
+	return ok
+}
+
+// listedJob returns the matching execution (nil once replaced) and all
+// latest jobs so a failure on a later page can veto a batch. A rerun of one job copies
 // every job it leaves alone into the new attempt under a new id and attempt
 // number, keeping the runner and start time, so a later attempt alone does not
 // show this job was rerun, and the copy's id is the one GitHub will rerun.
-func listedJob(ctx context.Context, owner, repo string, job WorkflowJob, installationToken string) (*WorkflowJob, error) {
+func listedJob(ctx context.Context, owner, repo string, job WorkflowJob, installationToken string) (*WorkflowJob, []WorkflowJob, error) {
+	var current *WorkflowJob
+	var jobs []WorkflowJob
 	// GitHub answers 502 after 10s, which larger pages of a rerun's jobs take.
 	const perPage = 20
 	for page := 1; ; page++ {
 		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs/%d/jobs?filter=latest&per_page=%d&page=%d", owner, repo, job.RunID, perPage, page)
 		resp, err := githubRequest(ctx, "GET", endpoint, installationToken)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
 			respBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return nil, &githubError{Status: resp.StatusCode, Body: string(respBody)}
+			return nil, nil, &githubError{Status: resp.StatusCode, Body: string(respBody)}
 		}
 		var result struct {
 			Jobs []WorkflowJob `json:"jobs"`
@@ -706,15 +748,16 @@ func listedJob(ctx context.Context, owner, repo string, job WorkflowJob, install
 		err = json.NewDecoder(resp.Body).Decode(&result)
 		resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("decode jobs of run %d: %w", job.RunID, err)
+			return nil, nil, fmt.Errorf("decode jobs of run %d: %w", job.RunID, err)
 		}
 		for _, candidate := range result.Jobs {
 			if candidate.Name == job.Name && candidate.RunnerName == job.RunnerName && candidate.StartedAt.Equal(job.StartedAt) {
-				return &candidate, nil
+				current = &candidate
 			}
 		}
+		jobs = append(jobs, result.Jobs...)
 		if len(result.Jobs) < perPage {
-			return nil, nil
+			return current, jobs, nil
 		}
 	}
 }
