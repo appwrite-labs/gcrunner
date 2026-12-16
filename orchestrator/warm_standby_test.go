@@ -3,6 +3,7 @@ package function
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -229,11 +230,15 @@ func TestHandleStandbyCreatesSingleStandbyVMWithTTLAndLabels(t *testing.T) {
 	if created == nil {
 		t.Fatal("expected standby VM to be created")
 	}
-	if !strings.HasPrefix(created.GetName(), "gcrunner-standby-n2d-highcpu-32-") {
-		t.Fatalf("VM name = %q, want prefix gcrunner-standby-n2d-highcpu-32-", created.GetName())
+	pool := standbyPoolKey(event.Repository, parseJobLabels(event.WorkflowJob.Labels))
+	if !strings.HasPrefix(pool, "n2d-highcpu-32-") {
+		t.Fatalf("pool = %q, want the preset and a repository hash", pool)
 	}
-	if created.Labels[standbyLabelKey] != "n2d-highcpu-32" {
-		t.Fatalf("standby label = %q, want n2d-highcpu-32", created.Labels[standbyLabelKey])
+	if !strings.HasPrefix(created.GetName(), "gcrunner-standby-"+pool+"-") {
+		t.Fatalf("VM name = %q, want prefix gcrunner-standby-%s-", created.GetName(), pool)
+	}
+	if created.Labels[standbyLabelKey] != pool {
+		t.Fatalf("standby label = %q, want %s", created.Labels[standbyLabelKey], pool)
 	}
 	if got := created.GetScheduling().GetMaxRunDuration().GetSeconds(); got != int64((15*time.Minute + lifetime("")).Seconds()) {
 		t.Fatalf("MaxRunDuration = %ds, want %ds", got, int64((15*time.Minute + lifetime("")).Seconds()))
@@ -246,5 +251,62 @@ func TestHandleStandbyCreatesSingleStandbyVMWithTTLAndLabels(t *testing.T) {
 	}
 	if !strings.Contains(startup, "sleep 900") {
 		t.Fatalf("startup script did not apply 15m (900s) idle watchdog")
+	}
+}
+
+func TestStandbyPoolsAreScopedToTheirRepository(t *testing.T) {
+	job := parseJobLabels([]string{"gcrunner=pool/runner=backend-highcpu"})
+	other := Repository{FullName: "appwrite-labs/console", Name: "console", Owner: RepositoryOwner{Login: "appwrite-labs"}}
+	if standbyPoolKey(cloudRepository, job) == standbyPoolKey(other, job) {
+		t.Fatalf("two repositories share standby pool %q", standbyPoolKey(cloudRepository, job))
+	}
+	renamed := Repository{FullName: "Appwrite-Labs/Cloud"}
+	if standbyPoolKey(cloudRepository, job) != standbyPoolKey(renamed, job) {
+		t.Errorf("pool key depends on the repository name's case")
+	}
+
+	origSchedule, origNow := schedule, warmPoolNow
+	t.Cleanup(func() { schedule, warmPoolNow = origSchedule, origNow })
+	warmPoolNow = func() time.Time { return time.Unix(1700000500, 0) }
+	names := map[string]bool{}
+	schedule = func(_ context.Context, _ string, _ []byte, name string, _ time.Time) error {
+		names[name] = true
+		return nil
+	}
+	for _, repository := range []Repository{cloudRepository, other} {
+		if err := enqueueStandby(context.Background(), nil, repository, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(names) != 2 {
+		t.Errorf("standby tasks %v, want one per repository in the same minute", names)
+	}
+
+	long := parseJobLabels([]string{"gcrunner=pool/runner=an-extremely-long-runner-preset-name-for-testing"})
+	name := "gcrunner-standby-" + standbyPoolKey(cloudRepository, long) + "-1700000500"
+	if !regexp.MustCompile(`^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`).MatchString(name) {
+		t.Errorf("standby VM name %q is not a valid Compute Engine name", name)
+	}
+}
+
+// A standby can take a fork's pooled job before its queued task runs, so the
+// run is still refused and cancelled even though GitHub reports it started.
+func TestAForkRunAStandbyAlreadyTookIsCancelled(t *testing.T) {
+	withRunSourceLookup(t)
+	origStatus := queuedJobStatus
+	t.Cleanup(func() { queuedJobStatus = origStatus })
+	queuedJobStatus = func(context.Context, string, string, int64) (string, error) { return jobStatusInProgress, nil }
+	gh := &github{checkStatus: http.StatusCreated, headRepository: "mallory/cloud"}
+	useGitHub(t, gh)
+	code := deliverTask(t, "/task/queued", WorkflowJobEvent{
+		Action:      "queued",
+		WorkflowJob: WorkflowJob{ID: 42, Name: "build", RunID: 7, HeadSHA: "6d8b388", Labels: []string{"gcrunner=pool/runner=backend-highcpu"}},
+		Repository:  cloudRepository,
+	})
+	if code != http.StatusOK {
+		t.Errorf("status %d, want 200", code)
+	}
+	if len(gh.checks) != 1 || gh.cancels != 1 {
+		t.Fatalf("%d check runs and %d cancels, want the fork's run failed and cancelled", len(gh.checks), gh.cancels)
 	}
 }

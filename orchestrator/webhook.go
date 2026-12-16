@@ -408,7 +408,7 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		taskPath = "/task/completed"
 	case "in_progress":
 		if isPooledJob(job) && warmStandbyEnabled(warmPoolNow()) {
-			if err := enqueueStandby(ctx, body, job); err != nil {
+			if err := enqueueStandby(ctx, body, payload.Repository, job); err != nil {
 				log.Printf("WARN enqueuing standby check for job %d: %v", payload.WorkflowJob.ID, err)
 			}
 		}
@@ -590,15 +590,26 @@ func provisionJob(ctx context.Context, event WorkflowJobEvent) (*RunnerLabels, e
 		log.Printf("Job %d: not a gcrunner job, skipping", event.WorkflowJob.ID)
 		return nil, nil
 	}
-	if left, err := leftQueue(ctx, event); err != nil || left {
-		return nil, err
+	var err error
+	if isPooledJob(job) {
+		// A warm standby takes any job asking for its pool label, a fork's
+		// included, before this task runs, so the source is checked before
+		// anything that sees the job has started.
+		err = checkRunSource(ctx, event)
 	}
-	if handled, err := standbyHandledJob(ctx, event, job); err != nil || handled {
-		return nil, err
+	if err == nil {
+		if left, err := leftQueue(ctx, event); err != nil || left {
+			return nil, err
+		}
+		if handled, err := standbyHandledJob(ctx, event, job); err != nil || handled {
+			return nil, err
+		}
+		if !isPooledJob(job) {
+			err = checkRunSource(ctx, event)
+		}
 	}
 
 	var labels *RunnerLabels
-	err := checkRunSource(ctx, event)
 	if err == nil {
 		labels, err = resolveJob(ctx, event, job)
 	}

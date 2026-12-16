@@ -2,6 +2,7 @@ package function
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,10 +64,18 @@ func standbyPresetSlug(job *JobLabels) string {
 	if slug == "" {
 		slug = "default"
 	}
-	if len(slug) > 32 {
-		slug = strings.TrimRight(slug[:32], "-")
+	if len(slug) > 26 {
+		slug = strings.TrimRight(slug[:26], "-")
 	}
 	return slug
+}
+
+// standbyPoolKey names one repository's standby pool for a preset. The queue
+// and project are shared by every repository, and a standby's runner
+// registration serves only its own, so the key carries a hash of it.
+func standbyPoolKey(repository Repository, job *JobLabels) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(repository.FullName)))
+	return fmt.Sprintf("%s-%x", standbyPresetSlug(job), sum[:4])
 }
 
 func warmStandbyTTL() time.Duration {
@@ -176,11 +185,11 @@ var (
 	provisionStandbyVM = createStandbyRunnerInstance
 )
 
-// enqueueStandby schedules at most one standby check per preset per 60-second
-// bucket so bursts of concurrent jobs cannot spawn multiple standby VMs.
-func enqueueStandby(ctx context.Context, body []byte, job *JobLabels) error {
+// enqueueStandby schedules at most one standby check per repository and preset
+// per 60-second bucket so bursts of concurrent jobs cannot spawn multiple standby VMs.
+func enqueueStandby(ctx context.Context, body []byte, repository Repository, job *JobLabels) error {
 	now := warmPoolNow()
-	name := fmt.Sprintf("standby-%s-%d", standbyPresetSlug(job), now.Unix()/60)
+	name := fmt.Sprintf("standby-%s-%d", standbyPoolKey(repository, job), now.Unix()/60)
 	err := schedule(ctx, standbyPath, body, name, now)
 	if status.Code(err) == codes.AlreadyExists {
 		return nil
@@ -217,7 +226,7 @@ func standbyHandledJob(ctx context.Context, event WorkflowJobEvent, job *JobLabe
 		// A standby may have just flipped busy=true milliseconds before GitHub
 		// updated the job's status from queued to in_progress. Only wait when a
 		// standby VM for this preset actually exists in GCE (0ms penalty when cold).
-		if vmNames, vmErr := standbyVMsLookup(ctx, standbyPresetSlug(job)); vmErr == nil && len(vmNames) > 0 {
+		if vmNames, vmErr := standbyVMsLookup(ctx, standbyPoolKey(event.Repository, job)); vmErr == nil && len(vmNames) > 0 {
 			hasStandby = true
 		}
 	}
@@ -267,15 +276,15 @@ func handleStandby(ctx context.Context, event WorkflowJobEvent) error {
 		return err
 	}
 	owner, repo := event.Repository.Owner.Login, event.Repository.Name
-	slug := standbyPresetSlug(job)
+	pool := standbyPoolKey(event.Repository, job)
 
 	idleRunners, busyNames, err := poolRunnersLookup(ctx, owner, repo, poolLabel)
 	if err != nil {
-		return fmt.Errorf("list pool runners for %s: %w", slug, err)
+		return fmt.Errorf("list pool runners for %s: %w", pool, err)
 	}
-	vmNames, err := standbyVMsLookup(ctx, slug)
+	vmNames, err := standbyVMsLookup(ctx, pool)
 	if err != nil {
-		return fmt.Errorf("list standby VMs for %s: %w", slug, err)
+		return fmt.Errorf("list standby VMs for %s: %w", pool, err)
 	}
 	nonBusyVMs := 0
 	for _, name := range vmNames {
@@ -286,22 +295,22 @@ func handleStandby(ctx context.Context, event WorkflowJobEvent) error {
 	available := max(idleRunners, nonBusyVMs)
 	if available >= warmStandbyMax() {
 		log.Printf("Standby pool %s already has %d available (idle=%d, booting/ready VMs=%d); skipping",
-			slug, available, idleRunners, nonBusyVMs)
+			pool, available, idleRunners, nonBusyVMs)
 		return nil
 	}
 
-	instanceName := fmt.Sprintf("gcrunner-standby-%s-%d", slug, warmPoolNow().Unix())
+	instanceName := fmt.Sprintf("gcrunner-standby-%s-%d", pool, warmPoolNow().Unix())
 	jitConfig, err := mintStandbyJIT(ctx, owner, repo, instanceName, event.WorkflowJob.Labels)
 	if err != nil {
 		return fmt.Errorf("generate standby JIT config %s: %w", instanceName, err)
 	}
-	if err := provisionStandbyVM(ctx, labels, instanceName, jitConfig, owner, repo, slug, ttl); err != nil {
+	if err := provisionStandbyVM(ctx, labels, instanceName, jitConfig, owner, repo, pool, ttl); err != nil {
 		if rmErr := removeIdleRunner(ctx, owner, repo, instanceName); rmErr != nil {
 			log.Printf("Could not remove standby runner registration %s after failed VM creation: %v", instanceName, rmErr)
 		}
 		return err
 	}
-	log.Printf("Pre-warmed standby VM %s for pool %s (idle TTL %s)", instanceName, slug, ttl)
+	log.Printf("Pre-warmed standby VM %s for pool %s (idle TTL %s)", instanceName, pool, ttl)
 	return nil
 }
 
@@ -363,8 +372,8 @@ func listPoolRunners(ctx context.Context, owner, repo, poolLabel string) (int, m
 	return idleCount, busyNames, nil
 }
 
-// listActiveStandbyVMs returns names of non-terminating GCE standby VMs for slug.
-func listActiveStandbyVMs(ctx context.Context, slug string) ([]string, error) {
+// listActiveStandbyVMs returns names of non-terminating GCE standby VMs in pool.
+func listActiveStandbyVMs(ctx context.Context, pool string) ([]string, error) {
 	client, err := compute.NewInstancesRESTClient(ctx, computeOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("create compute client: %w", err)
@@ -373,7 +382,7 @@ func listActiveStandbyVMs(ctx context.Context, slug string) ([]string, error) {
 
 	it := client.AggregatedList(ctx, &computepb.AggregatedListInstancesRequest{
 		Project: os.Getenv("GCP_PROJECT"),
-		Filter:  proto.String(fmt.Sprintf(`labels.%s = %q`, standbyLabelKey, slug)),
+		Filter:  proto.String(fmt.Sprintf(`labels.%s = %q`, standbyLabelKey, pool)),
 	})
 	var names []string
 	for {
@@ -382,7 +391,7 @@ func listActiveStandbyVMs(ctx context.Context, slug string) ([]string, error) {
 			return names, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("list standby VMs for %s: %w", slug, err)
+			return nil, fmt.Errorf("list standby VMs for %s: %w", pool, err)
 		}
 		for _, inst := range scope.Value.GetInstances() {
 			switch inst.GetStatus() {
@@ -401,10 +410,10 @@ type vmCreateOptions struct {
 
 // createStandbyRunnerInstance creates a standby VM that waits up to ttl for a
 // job and then lives as long as any runner VM does for it.
-func createStandbyRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceName, jitConfig, owner, repo, slug string, ttl time.Duration) error {
+func createStandbyRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceName, jitConfig, owner, repo, pool string, ttl time.Duration) error {
 	opts := vmCreateOptions{
 		idleTimeoutSeconds: max(int(ttl.Seconds()), 60),
-		extraLabels:        map[string]string{standbyLabelKey: slug},
+		extraLabels:        map[string]string{standbyLabelKey: pool},
 		maxRunDuration:     ttl + lifetime(labels.Timeout),
 	}
 	return createRunnerInstanceWithOptions(ctx, labels, instanceName, jitConfig, owner, repo, opts)
