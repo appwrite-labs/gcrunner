@@ -9,6 +9,18 @@ variable "zones" {
   default     = []
 }
 
+variable "network" {
+  description = "VPC network runner VMs join, as a URL such as projects/PROJECT/global/networks/NAME; empty uses the project's default network"
+  type        = string
+  default     = ""
+}
+
+variable "subnetwork" {
+  description = "Subnetwork runner VMs join, as a URL such as projects/PROJECT/regions/REGION/subnetworks/NAME; required when the network is custom-mode, empty lets Compute Engine pick one in auto-mode networks"
+  type        = string
+  default     = ""
+}
+
 variable "region" {
   description = "GCP region"
   type        = string
