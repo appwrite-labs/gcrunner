@@ -96,12 +96,12 @@ func scheduleTask(ctx context.Context, path string, payload []byte, name string,
 
 	// GitHub never redelivers a failed webhook, so a transient failure is
 	// retried here. The task is named, so an attempt that landed without an
-	// answer shows up as AlreadyExists on the next one.
+	// answer returns AlreadyExists on the next one, which callers handle.
 	for attempt := 1; ; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, createTaskTimeout)
 		_, err = client.CreateTask(attemptCtx, req)
 		cancel()
-		if err == nil || (attempt > 1 && status.Code(err) == codes.AlreadyExists) {
+		if err == nil {
 			return nil
 		}
 		code := status.Code(err)
