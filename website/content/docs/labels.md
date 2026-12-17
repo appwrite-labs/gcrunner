@@ -21,7 +21,7 @@ runs-on: gcrunner=${{ github.run_id }}/machine=n2d-standard-8/disk=100gb/spot=fa
 | `family` | — | Machine family for automatic type resolution (see below) |
 | `cpu` | — | vCPU constraint for auto/family resolution, e.g. `4` or `2+8` |
 | `ram` | — | RAM constraint in GB for auto/family resolution, e.g. `16` or `8+32` |
-| `spot` | `true` | Use Spot VMs — 60–91% cheaper, with automatic fallback to on-demand |
+| `spot` | `true` | Use Spot VMs — 60–91% cheaper; `false` uses on-demand |
 | `disk` | `75gb` | Boot disk size |
 | `disk-type` | `pd-ssd` | Boot disk type (e.g. `pd-ssd`, `pd-balanced`, `pd-standard`) |
 | `image` | `ubuntu24-full-x64` | Runner image (see [Images](#images)) |
@@ -79,7 +79,7 @@ When both are specified, the machine must satisfy both constraints. gcrunner pic
 
 ## Spot VMs
 
-Spot VMs are enabled by default (`spot=true`). They are significantly cheaper than on-demand but can be preempted with 30 seconds of warning. gcrunner automatically falls back to an on-demand VM if Spot capacity is unavailable in the target zone, and re-runs a job whose VM was preempted mid-run, up to three attempts in total. A re-run starts the job from its first step.
+Spot VMs are enabled by default (`spot=true`). They are significantly cheaper than on-demand but can be preempted with 30 seconds of warning. gcrunner tries the next zone if Spot capacity is unavailable, retries up to the 40 attempts the queue allows, and re-runs a job whose VM was preempted mid-run, up to three attempts in total. A re-run starts the job from its first step.
 
 For jobs that cannot tolerate preemption (e.g. production deploys), disable Spot:
 
