@@ -19,6 +19,9 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/api/option"
+
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 var (
@@ -318,6 +321,15 @@ func recordSchedule(t *testing.T) *[]scheduledTask {
 }
 
 func TestAPreemptedJobIsRerunOnceItsRunHasCompleted(t *testing.T) {
+	original := schedule
+	schedule = func(context.Context, string, []byte, string, time.Time) error {
+		return fmt.Errorf("create task: %w", grpcstatus.Error(codes.AlreadyExists, "name taken"))
+	}
+	code := failedJob(t, 1, &github{runStatus: "in_progress", rerunStatus: http.StatusCreated}, jobStart.Add(5*time.Minute))
+	schedule = original
+	if code != http.StatusOK {
+		t.Errorf("rerun check already scheduled: status %d, want 200", code)
+	}
 	for _, status := range []string{"queued", "in_progress"} {
 		gh := &github{runStatus: status, rerunStatus: http.StatusCreated}
 		tasks := recordSchedule(t)
