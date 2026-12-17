@@ -2,7 +2,9 @@ package function
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -10,6 +12,7 @@ import (
 
 	cloudtasks "cloud.google.com/go/cloudtasks/apiv2"
 	taskspb "cloud.google.com/go/cloudtasks/apiv2/cloudtaskspb"
+	"google.golang.org/api/idtoken"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -86,5 +89,22 @@ func scheduleTask(ctx context.Context, path string, payload []byte, name string,
 		return fmt.Errorf("create task: %w", err)
 	}
 
+	return nil
+}
+
+// verifyTaskToken checks the OIDC token Cloud Tasks signs each delivery with.
+func verifyTaskToken(ctx context.Context, r *http.Request) error {
+	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !found {
+		return errors.New("no bearer token")
+	}
+	payload, err := idtoken.Validate(ctx, token, os.Getenv("CLOUD_RUN_URL")+r.URL.Path)
+	if err != nil {
+		return err
+	}
+	email, _ := payload.Claims["email"].(string)
+	if email == "" || email != os.Getenv("CLOUD_TASKS_SA_EMAIL") {
+		return fmt.Errorf("token belongs to %q", email)
+	}
 	return nil
 }

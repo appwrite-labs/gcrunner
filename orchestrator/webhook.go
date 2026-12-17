@@ -456,6 +456,7 @@ var (
 	loadSecret = getSecret
 	enqueue    = enqueueTask
 	schedule   = scheduleTask
+	verifyTask = verifyTaskToken
 )
 
 // HandleTask handles requests from Cloud Tasks at /task/* paths.
@@ -473,6 +474,11 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-CloudTasks-TaskName") == "" {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
+	}
+
+	// Logged only until a release shows the token arrives intact.
+	if err := verifyTask(ctx, r); err != nil {
+		log.Printf("Task %s: caller not verified: %v", r.URL.Path, err)
 	}
 
 	body, err := io.ReadAll(r.Body)
