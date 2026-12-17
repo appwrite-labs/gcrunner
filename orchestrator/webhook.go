@@ -803,7 +803,7 @@ func deferRerun(ctx context.Context, event WorkflowJobEvent) error {
 	}
 	at := time.Now().Add(rerunDelay)
 	name := fmt.Sprintf("job-%d-rerun-%d", event.WorkflowJob.ID, at.Unix())
-	if err := schedule(ctx, rerunPath, body, name, at); err != nil {
+	if err := schedule(ctx, rerunPath, body, name, at); err != nil && status.Code(err) != codes.AlreadyExists {
 		return fmt.Errorf("defer rerun of job %d: %w", event.WorkflowJob.ID, err)
 	}
 	log.Printf("Job %d: run still in progress, checking again in %s", event.WorkflowJob.ID, rerunDelay)
