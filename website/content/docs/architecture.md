@@ -64,6 +64,7 @@ The orchestrator is the only always-on component (though it scales to zero when 
 - **`/webhook`** — Receives `workflow_job` events from GitHub, verifies the HMAC signature, and enqueues a Cloud Tasks task.
 - **`/task/queued`** — Provisions a new ephemeral VM for the job. Called by Cloud Tasks, authenticated with OIDC.
 - **`/task/check`** — Scheduled 5 minutes after a VM is created. While the job is still queued, it checks again every 5 minutes, and if the job's VM is gone (runner dropped by GitHub, or spot VM preempted before the job started) it provisions a replacement, up to 3 times per job. Called by Cloud Tasks, authenticated with OIDC.
+- **`/task/sweep`** — Scheduled 5 to 10 minutes after any queued or completed task of a run, at most once per run every 5 minutes. It lists the run's jobs and queues each gcrunner job that has been queued for 1 to 30 minutes without a `queued` webhook, which GitHub does not send again. Called by Cloud Tasks, authenticated with OIDC.
 - **`/task/completed`** — Force-deletes the VM as a safety net after job completion. Called by Cloud Tasks, authenticated with OIDC.
 
 Secrets (GitHub App credentials, webhook secret) are read from Secret Manager at runtime — never stored in environment variables or config files.

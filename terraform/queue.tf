@@ -11,7 +11,7 @@ resource "google_cloud_tasks_queue" "webhook" {
     max_doublings = 6
   }
 
-  # Queued, completed, check and rerun tasks all share this rate.
+  # Queued, completed, check, rerun and sweep tasks all share this rate.
   rate_limits {
     max_dispatches_per_second = var.task_dispatch_rate
   }
