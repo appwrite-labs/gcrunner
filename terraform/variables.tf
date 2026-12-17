@@ -9,6 +9,29 @@ variable "zones" {
   default     = []
 }
 
+variable "warm_standby_ttl" {
+  description = "How long a warm standby VM waits for a job before deleting itself, as a Go duration such as 15m; empty disables warm standby"
+  type        = string
+  default     = ""
+}
+
+variable "warm_standby_window" {
+  description = "When standby VMs are started: always, or days:HH:MM-HH:MM:Timezone such as mon-fri:08:00-19:00:America/New_York (days: mon-fri or all)"
+  type        = string
+  default     = "always"
+}
+
+variable "warm_standby_max" {
+  description = "Most idle standby VMs kept per runner shape"
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.warm_standby_max >= 1
+    error_message = "warm_standby_max must be at least 1."
+  }
+}
+
 variable "region" {
   description = "GCP region"
   type        = string

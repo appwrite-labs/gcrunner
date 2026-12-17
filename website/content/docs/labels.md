@@ -15,7 +15,7 @@ runs-on: gcrunner=${{ github.run_id }}/machine=n2d-standard-8/disk=100gb/spot=fa
 
 | Label | Default | Description |
 |---|---|---|
-| `gcrunner` | *(required)* | Identifies the job. Use `${{ github.run_id }}` as the value. |
+| `gcrunner` | *(required)* | Identifies the job. Use `${{ github.run_id }}` as the value, or `pool` for a job that may run on a [warm standby](/docs/warm-standby/). |
 | `runner` | — | A preset from `.github/gcrunner.yml` to start from (see [Repository Configuration](/docs/configuration/)) |
 | `machine` | `n2d-standard-2` | Exact GCE machine type |
 | `family` | — | Machine family for automatic type resolution (see below) |
