@@ -90,6 +90,12 @@ Every VM also carries a lifetime cap, the job's `timeout` label or six hours plu
 
 The boot disk is set to auto-delete, so no data persists after the VM is gone.
 
+Every VM and its boot disk carry the label `gcrunner=true`, plus any set in the Terraform variable `runner_labels`. Compute Engine bills the disk separately from the VM, so labelling both lets a Cloud Billing report filtered on one label show the whole cost of the runners. Labels apply to VMs created after the change.
+
+```sh
+terraform apply -var="project_id=YOUR_PROJECT_ID" -var='runner_labels={"cost-center":"ci"}'
+```
+
 #### Docker network MTU
 
 GCE networks commonly use a 1460-byte MTU, while Docker defaults to 1500. At boot, gcrunner reads the default-route NIC's MTU and merges it into `/etc/docker/daemon.json`, preserving unrelated settings and keeping the replacement file root-only (`0600`). It validates the configuration, restarts Docker, and checks the default bridge before starting the runner. Kind copies this bridge MTU when creating its network, so workflows do not need to pre-create a special `kind` network.

@@ -423,6 +423,7 @@ func runnerInstance(name, zone, machineType string, labels *RunnerLabels, startu
 					SourceImage: proto.String(sourceImage),
 					DiskSizeGb:  proto.Int64(diskSizeGB),
 					DiskType:    proto.String(fmt.Sprintf("zones/%s/diskTypes/%s", zone, labels.DiskType)),
+					Labels:      runnerResourceLabels(),
 				},
 			},
 		},
@@ -453,9 +454,7 @@ func runnerInstance(name, zone, machineType string, labels *RunnerLabels, startu
 				},
 			},
 		},
-		Labels: map[string]string{
-			"gcrunner": "true",
-		},
+		Labels: runnerResourceLabels(),
 		ServiceAccounts: []*computepb.ServiceAccount{
 			{
 				Email: proto.String(fmt.Sprintf("gcrunner-runner@%s.iam.gserviceaccount.com", project)),
@@ -747,4 +746,25 @@ func classifyInsertError(err error) insertErrorKind {
 		return insertErrorNoMachineType
 	}
 	return insertErrorRetryable
+}
+
+// runnerResourceLabels returns the labels a runner VM and its boot disk carry:
+// gcrunner=true plus GCRUNNER_RESOURCE_LABELS ("key=value,key=value"), so
+// billing reports can attribute both to whatever the operator chooses.
+func runnerResourceLabels() map[string]string {
+	labels := map[string]string{}
+	for _, pair := range strings.Split(os.Getenv("GCRUNNER_RESOURCE_LABELS"), ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok || key == "" {
+			log.Printf("Ignoring malformed GCRUNNER_RESOURCE_LABELS entry %q", pair)
+			continue
+		}
+		labels[key] = value
+	}
+	labels["gcrunner"] = "true"
+	return labels
 }
