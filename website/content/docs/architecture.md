@@ -82,7 +82,7 @@ VMs are ephemeral — one per job, created on demand, destroyed on completion. E
 
 1. Boots from an immutable runner image (Ubuntu 24.04 or 22.04).
 2. Reads the JIT runner config from the instance metadata server, then immediately deletes it.
-3. Matches Docker's bridge MTU to the default-route NIC and restarts Docker before any job runs.
+3. Matches Docker's bridge MTU to the default-route NIC, restarting Docker if it was not already set, before any job runs.
 4. Optionally starts the local cache server if a GCS bucket is configured.
 5. Registers with GitHub and picks up the job.
 6. Deletes itself when the runner exits, whether the job finished or the runner never got one within ten minutes of listening.
@@ -93,7 +93,7 @@ The boot disk is set to auto-delete, so no data persists after the VM is gone.
 
 #### Docker network MTU
 
-GCE networks commonly use a 1460-byte MTU, while Docker defaults to 1500. At boot, gcrunner reads the default-route NIC's MTU and merges it into `/etc/docker/daemon.json`, preserving unrelated settings and keeping the replacement file root-only (`0600`). It validates the configuration, restarts Docker, and checks the default bridge before starting the runner. Kind copies this bridge MTU when creating its network, so workflows do not need to pre-create a special `kind` network.
+GCE networks commonly use a 1460-byte MTU, while Docker defaults to 1500. At boot, gcrunner reads the default-route NIC's MTU and merges it into `/etc/docker/daemon.json`, preserving unrelated settings and keeping the replacement file root-only (`0600`). It validates the configuration, restarts Docker, and checks the default bridge before starting the runner. An image whose saved configuration already matches, with a running bridge at the right MTU, skips the restart, which saves several seconds of boot. Kind copies this bridge MTU when creating its network, so workflows do not need to pre-create a special `kind` network.
 
 On Docker Engine 27+, gcrunner also sets the default MTU for newly created user-defined bridge networks, including Compose networks. Older engines receive only the default-bridge setting. Existing user-defined networks and Docker daemons nested inside containers are not modified; images should not ship a pre-created `kind` network.
 
