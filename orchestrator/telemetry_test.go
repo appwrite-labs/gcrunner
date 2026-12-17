@@ -279,3 +279,17 @@ func TestTaskAttemptsRecordTheirRetryDepth(t *testing.T) {
 		t.Errorf("retry depth count=%d sum=%v, want one observation of 18", count, sum)
 	}
 }
+
+func TestJobsForOtherRunnersGetNoTask(t *testing.T) {
+	for _, action := range []string{"queued", "completed"} {
+		event := WorkflowJobEvent{
+			Action:      action,
+			WorkflowJob: WorkflowJob{ID: 99, RunID: 7, Labels: []string{"ubuntu-latest"}},
+			Repository:  Repository{FullName: "appwrite-labs/cloud", Name: "cloud", Owner: RepositoryOwner{Login: "appwrite-labs"}},
+		}
+		// Enqueuing fails, so only a webhook that enqueues nothing succeeds.
+		if code := deliverWebhookEnqueuing(t, event, errors.New("queue unavailable")); code != http.StatusOK {
+			t.Errorf("%s: status %d, want 200 without a task", action, code)
+		}
+	}
+}
