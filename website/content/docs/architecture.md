@@ -167,7 +167,7 @@ flowchart TD
 
 ## Spot Capacity
 
-Spot VMs are used by default. If a zone has no Spot capacity or is out of quota, the orchestrator moves to the next zone. If no zone takes the job, Cloud Tasks retries it until capacity frees. A job never switches to an on-demand VM on its own; set `spot=false` to request one.
+Spot VMs are used by default. If a zone has no Spot capacity or is out of quota, the orchestrator moves to the next zone. If no zone takes the job, Cloud Tasks retries it, up to the 40 attempts the queue allows. A job never switches to an on-demand VM on its own; set `spot=false` to request one.
 
 ```mermaid
 flowchart LR
@@ -176,5 +176,5 @@ flowchart LR
     B -- available --> Z
     B -- full --> C[Try the remaining zones]
     C -- available --> Z
-    C -- full --> D[Cloud Tasks retries later]
+    C -- full --> D[Cloud Tasks retries, up to 40 attempts]
 ```
