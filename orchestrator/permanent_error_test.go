@@ -111,8 +111,16 @@ func TestQueuedTaskRetriesOnlyWhatCanSucceed(t *testing.T) {
 	if code, _ := queuedTask(t, errors.New("every zone out of quota"), 0); code != http.StatusInternalServerError {
 		t.Errorf("quota: status %d, want 500 so Cloud Tasks retries", code)
 	}
+	stub := verifyTask
+	verifyTask = verifyTaskToken
+	code, _ := queuedTask(t, nil, 0)
+	verifyTask = stub
+	if code != http.StatusForbidden {
+		t.Errorf("no Cloud Tasks token: status %d, want 403", code)
+	}
 	limited := fmt.Errorf("generate JIT config: %w", &rateLimitError{Wait: 3 * time.Minute})
-	code, scheduled := queuedTask(t, limited, 0)
+	var scheduled []scheduledTask
+	code, scheduled = queuedTask(t, limited, 0)
 	if code != http.StatusOK || len(scheduled) != 1 || scheduled[0].path != "/task/queued" || scheduled[0].event.WorkflowJob.ID != 42 ||
 		time.Until(scheduled[0].at).Round(time.Minute) != 3*time.Minute {
 		t.Errorf("rate limit: status %d, scheduled %+v, want 200 and job 42 queued again in 3m", code, scheduled)
