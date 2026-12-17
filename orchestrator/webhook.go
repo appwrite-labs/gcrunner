@@ -457,6 +457,7 @@ var (
 	enqueue    = enqueueTask
 	schedule   = scheduleTask
 	verifyTask = verifyTaskToken
+	sweep      = scheduleSweep
 )
 
 // HandleTask handles requests from Cloud Tasks at /task/* paths.
@@ -495,8 +496,12 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/task/queued":
 		err = handleQueued(ctx, payload)
+		sweep(ctx, payload)
 	case "/task/completed":
 		err = handleCompleted(ctx, payload)
+		sweep(ctx, payload)
+	case sweepPath:
+		err = handleSweep(ctx, payload)
 	case rerunPath:
 		err = handleRerun(ctx, payload)
 	case checkPath:
@@ -696,6 +701,67 @@ func scheduleCheck(ctx context.Context, check checkTask) error {
 	return nil
 }
 
+const (
+	sweepPath     = "/task/sweep"
+	sweepInterval = 5 * time.Minute
+	// sweepLimit stays inside the time Cloud Tasks keeps the name of a queued
+	// task, which is how a sweep tells that the webhook arrived.
+	sweepLimit = 30 * time.Minute
+)
+
+// scheduleSweep schedules handleSweep for the job's run, one per run and
+// interval, at least one interval after the task that asks for it. A sweep
+// that is not scheduled is left to the run's next task.
+func scheduleSweep(ctx context.Context, event WorkflowJobEvent) {
+	if parseJobLabels(event.WorkflowJob.Labels) == nil {
+		return
+	}
+	run := event.WorkflowJob.RunID
+	body, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("Run %d: sweep not scheduled: %v", run, err)
+		return
+	}
+	at := time.Now().Truncate(sweepInterval).Add(2 * sweepInterval)
+	name := fmt.Sprintf("run-%d-sweep-%d", run, at.Unix())
+	if err := schedule(ctx, sweepPath, body, name, at); err != nil && status.Code(err) != codes.AlreadyExists {
+		log.Printf("Run %d: sweep not scheduled: %v", run, err)
+	}
+}
+
+// handleSweep queues the jobs of a run whose queued webhook never arrived,
+// which GitHub does not send again.
+func handleSweep(ctx context.Context, event WorkflowJobEvent) error {
+	owner, repo, run := event.Repository.Owner.Login, event.Repository.Name, event.WorkflowJob.RunID
+	installationToken, err := getInstallationToken(ctx, owner)
+	if err != nil {
+		return fmt.Errorf("get installation token: %w", err)
+	}
+	_, jobs, err := listedJob(ctx, owner, repo, event.WorkflowJob, installationToken)
+	if err != nil {
+		return fmt.Errorf("list jobs of run %d: %w", run, err)
+	}
+	for _, job := range jobs {
+		age := time.Since(job.CreatedAt)
+		if job.Status != jobStatusQueued || age < staleQueued || age > sweepLimit || parseJobLabels(job.Labels) == nil {
+			continue
+		}
+		body, err := json.Marshal(WorkflowJobEvent{Action: jobStatusQueued, WorkflowJob: job, Repository: event.Repository})
+		if err != nil {
+			return fmt.Errorf("encode job %d: %w", job.ID, err)
+		}
+		err = enqueue(ctx, "/task/queued", body, job.ID)
+		if status.Code(err) == codes.AlreadyExists {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("queue job %d: %w", job.ID, err)
+		}
+		log.Printf("Job %d: queued %s ago with no webhook, queued by the sweep of run %d", job.ID, age.Round(time.Second), run)
+	}
+	return nil
+}
+
 // Indirected so tests can drive HandleTask without Compute or GitHub.
 var (
 	provisionVM = createRunnerVM
@@ -871,6 +937,7 @@ type WorkflowJobEvent struct {
 type WorkflowJob struct {
 	ID           int64     `json:"id"`
 	Name         string    `json:"name"`
+	Status       string    `json:"status"`
 	RunID        int64     `json:"run_id"`
 	HeadSHA      string    `json:"head_sha"`
 	Labels       []string  `json:"labels"`

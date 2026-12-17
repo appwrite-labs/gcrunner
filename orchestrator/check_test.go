@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +131,29 @@ func TestAJobStillQueuedAfterItsVMIsGoneGetsAtMostThreeNewRunners(t *testing.T) 
 	r.drain()
 	if len(r.runners) != 4 {
 		t.Errorf("%d runners, want the first and 3 replacements", len(r.runners))
+	}
+
+	// A sweep of the run queues only the job whose webhook never arrived.
+	stranded := WorkflowJob{ID: 43, Status: "queued", RunID: 7, Labels: []string{"gcrunner=7/runner=deploy"}, CreatedAt: time.Now().Add(-10 * time.Minute)}
+	received, fresh, started, hosted := stranded, stranded, stranded, stranded
+	received.ID = 42
+	fresh.ID, fresh.CreatedAt = 44, time.Now()
+	started.ID, started.Status = 45, "in_progress"
+	hosted.ID, hosted.Labels = 46, []string{"ubuntu-latest"}
+	r.github.latest = []WorkflowJob{received, stranded, fresh, started, hosted}
+	var queued []int64
+	original := enqueue
+	t.Cleanup(func() { enqueue = original })
+	enqueue = func(_ context.Context, _ string, _ []byte, id int64) error {
+		if id == received.ID {
+			return fmt.Errorf("create task: %w", status.Error(codes.AlreadyExists, "task exists"))
+		}
+		queued = append(queued, id)
+		return nil
+	}
+	body := `{"workflow_job": {"run_id": 7}, "repository": {"name": "cloud", "owner": {"login": "appwrite-labs"}}}`
+	if code := r.deliver(pendingTask{sweepPath, []byte(body)}); code != http.StatusOK || !slices.Equal(queued, []int64{stranded.ID}) {
+		t.Errorf("sweep: status %d and jobs %v queued, want 200 and job %d alone", code, queued, stranded.ID)
 	}
 }
 
