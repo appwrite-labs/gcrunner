@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 		return event.Repository.FullName, nil
 	}
 	queuedJobStatus = func(context.Context, string, string, int64) (string, error) { return jobStatusQueued, nil }
+	verifyTask = func(context.Context, *http.Request) error { return nil }
 	os.Exit(m.Run())
 }
 

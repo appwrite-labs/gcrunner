@@ -460,8 +460,8 @@ var (
 )
 
 // HandleTask handles requests from Cloud Tasks at /task/* paths.
-// Cloud Run IAM ensures only the tasks SA can invoke this endpoint.
-// The X-CloudTasks-TaskName header is set automatically by Cloud Tasks.
+// The service is public for GitHub webhooks, so each delivery must carry the
+// OIDC token Cloud Tasks signs for the tasks service account.
 func HandleTask(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -470,15 +470,10 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the request comes from Cloud Tasks
-	if r.Header.Get("X-CloudTasks-TaskName") == "" {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-
-	// Logged only until a release shows the token arrives intact.
 	if err := verifyTask(ctx, r); err != nil {
 		log.Printf("Task %s: caller not verified: %v", r.URL.Path, err)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
 	}
 
 	body, err := io.ReadAll(r.Body)
