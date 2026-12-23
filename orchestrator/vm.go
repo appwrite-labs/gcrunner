@@ -201,8 +201,8 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 // createRunnerInstance tries every candidate zone. A zone that is out of quota
 // is skipped like any other soft failure, so one exhausted region does not hold
 // up a job the rest of the pool could run. Zones pinned with a zone= label
-// rotate like pool zones, so a runner preset that narrows the pool to a few
-// zones still spreads consecutive jobs across them.
+// are ordered like pool zones, so a runner preset that narrows the pool to a
+// few zones still spreads consecutive jobs across them.
 // If no zone accepts the job the last failure is returned, flagged as a quota
 // error when at least one zone was out of quota, which leaves Cloud Tasks to
 // retry once capacity frees.
@@ -222,9 +222,9 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 	guessed := false
 	switch {
 	case labels.Zone != "":
-		zones = rotate(strings.Split(labels.Zone, "+"), nextZoneOffset())
+		zones = strings.Split(labels.Zone, "+")
 	case len(configuredZones()) > 0:
-		zones = rotate(configuredZones(), nextZoneOffset())
+		zones = configuredZones()
 	default:
 		var zoneErr error
 		zones, zoneErr = ListZones(ctx, project, region)
@@ -233,8 +233,8 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 			zones = []string{region + "-a", region + "-b", region + "-c"}
 			guessed = true
 		}
-		zones = rotate(zones, nextZoneOffset())
 	}
+	zones = orderZones(ctx, zones, labels.Spot, instanceName)
 
 	var lastErr error
 	var outOfQuota []string
@@ -577,41 +577,26 @@ func jobsPreempted(ctx context.Context, jobs []WorkflowJob) (bool, error) {
 		}
 		pending[job.RunnerName] = job
 	}
-	client, err := compute.NewGlobalOperationsRESTClient(ctx, computeOptions...)
-	if err != nil {
-		return false, fmt.Errorf("create compute client: %w", err)
-	}
-	defer client.Close()
-
-	it := client.AggregatedList(ctx, &computepb.AggregatedListGlobalOperationsRequest{
-		Project: os.Getenv("GCP_PROJECT"),
-		Filter:  proto.String(fmt.Sprintf("operationType = %q", preemptedOperation)),
-	})
-	for {
-		scope, err := it.Next()
-		if err == iterator.Done {
-			return false, nil
-		}
+	for operation, err := range preemptions(ctx) {
 		if err != nil {
-			return false, fmt.Errorf("list preemptions: %w", err)
+			return false, err
 		}
-		for _, operation := range scope.Value.GetOperations() {
-			job, ok := pending[path.Base(operation.GetTargetLink())]
-			if !ok {
-				continue
-			}
-			at, err := time.Parse(time.RFC3339Nano, operation.GetInsertTime())
-			if err != nil {
-				return false, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
-			}
-			if !at.Before(job.StartedAt) && !at.After(job.CompletedAt) {
-				delete(pending, job.RunnerName)
-				if len(pending) == 0 {
-					return true, nil
-				}
+		job, ok := pending[path.Base(operation.GetTargetLink())]
+		if !ok {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, operation.GetInsertTime())
+		if err != nil {
+			return false, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
+		}
+		if !at.Before(job.StartedAt) && !at.After(job.CompletedAt) {
+			delete(pending, job.RunnerName)
+			if len(pending) == 0 {
+				return true, nil
 			}
 		}
 	}
+	return false, nil
 }
 
 func deleteRunnerVM(ctx context.Context, name string) error {

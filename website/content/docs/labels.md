@@ -99,7 +99,7 @@ runs-on: gcrunner=${{ github.run_id }}/zone=us-central1-a
 runs-on: gcrunner=${{ github.run_id }}/zone=us-central1-a+us-central1-b
 ```
 
-Consecutive jobs start at the next zone in the list, so jobs spread across every zone you name. If a zone has no capacity (or the machine type is unavailable there), gcrunner moves to the next one.
+Consecutive jobs start at the next zone in the list, so jobs spread across every zone you name. Spot VMs start less often in zones where Google reclaimed many of your spot VMs lately, and a rerun tries the zone that reclaimed its VM last. If a zone has no capacity (or the machine type is unavailable there), gcrunner moves to the next one.
 
 ## Images
 
