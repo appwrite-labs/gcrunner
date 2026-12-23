@@ -689,13 +689,17 @@ func jobStatus(ctx context.Context, owner, repo string, jobID int64) (string, er
 // A single-job rerun carries every other failure into the next attempt.
 // Spend one attempt on the whole group only if every other failure also
 // has a matching preemption. The triggering execution was already verified.
+//
+// The last failure needs no preemption when it started only after every other
+// one had ended: that is a job reporting on the rest, which failed because they did.
 func batchPreemptions(ctx context.Context, current *WorkflowJob, jobs []WorkflowJob) bool {
 	if current.Conclusion != conclusionFailure {
 		return false
 	}
+	report := reportingJob(jobs)
 	var siblings []WorkflowJob
-	for _, j := range jobs {
-		if j.ID == current.ID {
+	for i, j := range jobs {
+		if j.ID == current.ID || i == report {
 			continue
 		}
 		switch j.Conclusion {
@@ -719,6 +723,26 @@ func batchPreemptions(ctx context.Context, current *WorkflowJob, jobs []Workflow
 		return false
 	}
 	return ok
+}
+
+// reportingJob returns the index of the failed job that started once every
+// other failure had ended, or -1 when there is none.
+func reportingJob(jobs []WorkflowJob) int {
+	last := -1
+	for i, j := range jobs {
+		if j.Conclusion == conclusionFailure && (last < 0 || j.StartedAt.After(jobs[last].StartedAt)) {
+			last = i
+		}
+	}
+	for i, j := range jobs {
+		if i == last || j.Conclusion != conclusionFailure {
+			continue
+		}
+		if j.CompletedAt.IsZero() || j.CompletedAt.After(jobs[last].StartedAt) {
+			return -1
+		}
+	}
+	return last
 }
 
 // listedJob returns the matching execution (nil once replaced) and all
