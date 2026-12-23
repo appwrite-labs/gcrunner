@@ -139,7 +139,7 @@ func TestZoneSelection(t *testing.T) {
 			var got [][]string
 			for i := 0; i < jobs; i++ {
 				tried = nil
-				err = createRunnerInstance(context.Background(), labels, fmt.Sprintf("vm-%d", i), "jit", "owner", "repo")
+				err = createRunnerInstance(context.Background(), labels, fmt.Sprintf("vm-%d", i), 1, "jit", "owner", "repo")
 				got = append(got, tried)
 			}
 

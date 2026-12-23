@@ -29,7 +29,7 @@ func seedReclaims(t *testing.T, reclaims []Reclaim) {
 }
 
 // firstZones creates jobs VMs and counts the zone each one tried first.
-func firstZones(t *testing.T, jobs int, instance string, labels *RunnerLabels) map[string]int {
+func firstZones(t *testing.T, jobs int, instance string, attempt int, labels *RunnerLabels) map[string]int {
 	t.Helper()
 	first := map[string]int{}
 	withInsert(t, func(_ context.Context, zone string, _ *computepb.Instance) error {
@@ -37,7 +37,7 @@ func firstZones(t *testing.T, jobs int, instance string, labels *RunnerLabels) m
 		return nil
 	})
 	for range jobs {
-		if err := createRunnerInstance(context.Background(), labels, instance, "jit", "owner", "repo"); err != nil {
+		if err := createRunnerInstance(context.Background(), labels, instance, attempt, "jit", "owner", "repo"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -79,7 +79,7 @@ func TestZoneSharesFollowRecentReclaims(t *testing.T) {
 
 func TestSpotJobsFavourZonesWithFewReclaims(t *testing.T) {
 	seedReclaims(t, reclaimed("zone-a", "gcrunner-1-1", 20, time.Now()))
-	first := firstZones(t, 2000, "gcrunner-7-42", spotLabels("zone-a+zone-b"))
+	first := firstZones(t, 2000, "gcrunner-7-42", 1, spotLabels("zone-a+zone-b"))
 	if first["zone-a"] < 50 || first["zone-a"] > 250 {
 		t.Errorf("the reclaimed zone started %d of 2000 jobs, want about 130", first["zone-a"])
 	}
@@ -89,19 +89,50 @@ func TestOnDemandJobsIgnoreReclaims(t *testing.T) {
 	seedReclaims(t, reclaimed("zone-a", "gcrunner-7-41", 20, time.Now()))
 	labels := spotLabels("zone-a+zone-b")
 	labels.Spot = false
-	if first := firstZones(t, 10, "gcrunner-7-42", labels); first["zone-a"] != 5 {
+	if first := firstZones(t, 10, "gcrunner-7-42", 1, labels); first["zone-a"] != 5 {
 		t.Errorf("zone-a started %d of 10 on-demand jobs, want 5", first["zone-a"])
 	}
 }
 
-func TestARunLeavesTheZoneThatReclaimedItsVM(t *testing.T) {
+func TestARerunLeavesTheZoneThatReclaimedItsVM(t *testing.T) {
 	now := time.Now()
 	seedReclaims(t, append(reclaimed("zone-a", "gcrunner-7-41", 1, now), reclaimed("zone-b", "gcrunner-70-1", 30, now)...))
-	if first := firstZones(t, 200, "gcrunner-7-42", spotLabels("zone-a+zone-b")); first["zone-a"] != 0 {
-		t.Errorf("%d of 200 jobs went back to the zone that reclaimed their run's VM", first["zone-a"])
+	if first := firstZones(t, 200, "gcrunner-7-42", 2, spotLabels("zone-a+zone-b")); first["zone-a"] != 0 {
+		t.Errorf("%d of 200 reruns went back to the zone that reclaimed their run's VM", first["zone-a"])
 	}
-	if first := firstZones(t, 5, "gcrunner-7-42", spotLabels("zone-a")); first["zone-a"] != 5 {
+	if first := firstZones(t, 200, "gcrunner-7-42", 1, spotLabels("zone-a+zone-b")); first["zone-a"] < 150 {
+		t.Errorf("%d of 200 first attempts started in the better zone, want about 190", first["zone-a"])
+	}
+	if first := firstZones(t, 5, "gcrunner-7-42", 2, spotLabels("zone-a")); first["zone-a"] != 5 {
 		t.Errorf("the only allowed zone started %d of 5 jobs", first["zone-a"])
+	}
+}
+
+func TestAPreemptedJobsReclaimIsKnownToItsRerun(t *testing.T) {
+	seedReclaims(t, nil)
+	failedJob(t, 1, &github{rerunStatus: http.StatusCreated}, jobStart.Add(5*time.Minute))
+	reclaims := reclaimCache.recent()
+	if len(reclaims) != 1 || reclaims[0].instance != "gcrunner-7-42" || reclaims[0].zone != "us-central1-a" {
+		t.Errorf("got %+v, want the reclaim of gcrunner-7-42 once", reclaims)
+	}
+}
+
+func TestQuotaErrorsMoveOnToAnotherRegion(t *testing.T) {
+	zoneOffset.Store(0)
+	var tried []string
+	withInsert(t, func(_ context.Context, zone string, _ *computepb.Instance) error {
+		tried = append(tried, zone)
+		if zone == "west1-b" {
+			return errQuota
+		}
+		return errStockout
+	})
+	labels := &RunnerLabels{Zone: "west1-b+west1-c+west4-a+west4-b", Machine: "n2-standard-2", MachineMode: machineModeExact}
+	if err := createRunnerInstance(context.Background(), labels, "vm", 1, "jit", "owner", "repo"); err == nil {
+		t.Fatal("expected an error with no zone taking the job")
+	}
+	if want := []string{"west1-b", "west4-a", "west4-b", "west1-c"}; !slices.Equal(tried, want) {
+		t.Errorf("tried %v, want %v", tried, want)
 	}
 }
 
@@ -112,7 +143,7 @@ func TestEveryZoneIsStillTriedWhenRanked(t *testing.T) {
 		tried = append(tried, zone)
 		return errQuota
 	})
-	if err := createRunnerInstance(context.Background(), spotLabels("zone-a+zone-b+zone-c"), "gcrunner-7-42", "jit", "owner", "repo"); err == nil {
+	if err := createRunnerInstance(context.Background(), spotLabels("zone-a+zone-b+zone-c"), "gcrunner-7-42", 2, "jit", "owner", "repo"); err == nil {
 		t.Fatal("expected an error with every zone out of quota")
 	}
 	if len(tried) != 3 || tried[2] != "zone-a" {
@@ -206,7 +237,7 @@ func TestJobsNeverWaitForReclaims(t *testing.T) {
 func TestZoneSharesAreReported(t *testing.T) {
 	collect := collectMetrics(t)
 	seedReclaims(t, reclaimed("zone-b", "gcrunner-1-1", 1000, time.Now()))
-	firstZones(t, 1, "gcrunner-7-42", spotLabels("zone-b+zone-a"))
+	firstZones(t, 1, "gcrunner-7-42", 1, spotLabels("zone-b+zone-a"))
 
 	got := map[string]float64{}
 	for _, scope := range collect().ScopeMetrics {

@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,7 @@ type ReclaimCache struct {
 }
 
 var reclaimCache = &ReclaimCache{
-	ttl:     5 * time.Minute,
+	ttl:     1 * time.Minute,
 	maxAge:  1 * time.Hour,
 	nowFunc: time.Now,
 	load:    listReclaims,
@@ -77,6 +78,16 @@ func (c *ReclaimCache) recent() []Reclaim {
 		return nil
 	}
 	return c.reclaims
+}
+
+// add records a reclaim found before the next refresh, so that the rerun it
+// causes already knows about it.
+func (c *ReclaimCache) add(reclaim Reclaim) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !slices.ContainsFunc(c.reclaims, func(known Reclaim) bool { return known.instance == reclaim.instance }) {
+		c.reclaims = append(slices.Clone(c.reclaims), reclaim)
+	}
 }
 
 func (c *ReclaimCache) refresh() {
@@ -108,15 +119,16 @@ func listReclaims(ctx context.Context) ([]Reclaim, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
 		}
-		// .../zones/<zone>/instances/<instance>
-		target := operation.GetTargetLink()
-		reclaims = append(reclaims, Reclaim{
-			instance: path.Base(target),
-			zone:     path.Base(path.Dir(path.Dir(target))),
-			at:       at,
-		})
+		reclaims = append(reclaims, newReclaim(operation, at))
 	}
 	return reclaims, nil
+}
+
+// newReclaim reads the VM from a target link that ends in
+// zones/<zone>/instances/<instance>.
+func newReclaim(operation *computepb.Operation, at time.Time) Reclaim {
+	target := operation.GetTargetLink()
+	return Reclaim{instance: path.Base(target), zone: path.Base(path.Dir(path.Dir(target))), at: at}
 }
 
 // preemptions walks every preemption Compute Engine still lists in the project.
@@ -152,10 +164,10 @@ func preemptions(ctx context.Context) iter.Seq2[*computepb.Operation, error] {
 }
 
 // orderZones is the order in which a job tries its zones. Spot VMs draw it by
-// chance, in favour of zones with few recent reclaims, and leave zones that
-// already took a VM from the same run for last. Without a reclaim in any of
+// chance, in favour of zones with few recent reclaims, and a rerun leaves zones
+// that already took a VM from its run for last. Without a reclaim in any of
 // the zones, and for on-demand VMs, the zones rotate evenly.
-func orderZones(ctx context.Context, zones []string, spot bool, instanceName string) []string {
+func orderZones(ctx context.Context, zones []string, spot bool, instanceName string, attempt int) []string {
 	rotated := rotate(zones, nextZoneOffset())
 	if !spot || len(zones) < 2 {
 		return rotated
@@ -169,7 +181,7 @@ func orderZones(ctx context.Context, zones []string, spot bool, instanceName str
 	lost := map[string]bool{}
 	for _, reclaim := range reclaims {
 		reclaimed[reclaim.zone] = true
-		if run != "" && strings.HasPrefix(reclaim.instance, run) {
+		if attempt > 1 && run != "" && strings.HasPrefix(reclaim.instance, run) {
 			lost[reclaim.zone] = true
 		}
 	}

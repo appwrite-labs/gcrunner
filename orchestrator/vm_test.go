@@ -43,7 +43,7 @@ func startVM(t *testing.T, zones string, fail map[string]error, home string) {
 		return fail[zone]
 	})
 	labels := &RunnerLabels{Machine: "n2-standard-2", MachineMode: "exact"}
-	if err := createRunnerInstance(context.Background(), labels, "vm", "jit", "owner", "repo"); err != nil {
+	if err := createRunnerInstance(context.Background(), labels, "vm", 1, "jit", "owner", "repo"); err != nil {
 		t.Fatalf("createRunnerInstance: %v", err)
 	}
 
@@ -83,7 +83,7 @@ func TestVMKeepsItsSerialConsoleInCloudLogging(t *testing.T) {
 		return nil
 	})
 	labels := &RunnerLabels{Machine: "n2-standard-2", MachineMode: "exact"}
-	if err := createRunnerInstance(context.Background(), labels, "vm", "jit", "owner", "repo"); err != nil {
+	if err := createRunnerInstance(context.Background(), labels, "vm", 1, "jit", "owner", "repo"); err != nil {
 		t.Fatalf("createRunnerInstance: %v", err)
 	}
 	if got := metadataItem(created, "serial-port-logging-enable"); got != "true" {
@@ -285,7 +285,7 @@ func TestEveryVMIsDeletedWhenItsLifetimeCapPasses(t *testing.T) {
 				got = instance.GetScheduling()
 				return nil
 			})
-			if err := createRunnerInstance(context.Background(), parseLabels([]string{tt.label}), "vm", "jit", "owner", "repo"); err != nil {
+			if err := createRunnerInstance(context.Background(), parseLabels([]string{tt.label}), "vm", 1, "jit", "owner", "repo"); err != nil {
 				t.Fatalf("createRunnerInstance: %v", err)
 			}
 			if got.GetInstanceTerminationAction() != "DELETE" {

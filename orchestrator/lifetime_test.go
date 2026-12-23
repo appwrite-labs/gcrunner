@@ -33,7 +33,7 @@ func bootVM(t *testing.T, runner, clock string, refusals, failures int) []string
 		return nil
 	})
 	labels := &RunnerLabels{Machine: "n2-standard-2", MachineMode: "exact"}
-	if err := createRunnerInstance(context.Background(), labels, "vm", "jit", "owner", "repo"); err != nil {
+	if err := createRunnerInstance(context.Background(), labels, "vm", 1, "jit", "owner", "repo"); err != nil {
 		t.Fatalf("createRunnerInstance: %v", err)
 	}
 
