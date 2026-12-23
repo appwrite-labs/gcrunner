@@ -3,8 +3,11 @@ package function
 import (
 	"context"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +55,7 @@ const (
 	attributeSpot        = "spot"
 	attributeOutcome     = "outcome"
 	attributeTask        = "task"
+	attributePool        = "pool"
 )
 
 // Outcomes of one VM creation attempt in one zone.
@@ -85,6 +89,7 @@ type instruments struct {
 	jobDuration   metric.Float64Histogram
 	webhookLag    metric.Float64Histogram
 	vmCreates     metric.Int64Counter
+	zoneShare     metric.Float64Gauge
 	preemptions   metric.Int64Counter
 	tasks         metric.Int64Counter
 	taskRetries   metric.Int64Histogram
@@ -220,6 +225,9 @@ func newInstruments(provider metric.MeterProvider) instruments {
 	vmCreates, _ := meter.Int64Counter("gcrunner.vm.creates",
 		metric.WithUnit("{attempt}"),
 		metric.WithDescription("VM creation attempts, one per zone tried, by outcome"))
+	zoneShare, _ := meter.Float64Gauge("gcrunner.zone.share",
+		metric.WithUnit("1"),
+		metric.WithDescription("Chance of a zone to be tried first for a spot VM, by the zones the job may use"))
 	preemptions, _ := meter.Int64Counter("gcrunner.job.preemptions",
 		metric.WithUnit("{job}"),
 		metric.WithDescription("Jobs that failed because their spot VM was preempted while they ran, by what was done about it"))
@@ -236,6 +244,7 @@ func newInstruments(provider metric.MeterProvider) instruments {
 		jobDuration:   jobDuration,
 		webhookLag:    webhookLag,
 		vmCreates:     vmCreates,
+		zoneShare:     zoneShare,
 		preemptions:   preemptions,
 		tasks:         tasks,
 		taskRetries:   taskRetries,
@@ -305,6 +314,17 @@ func recordVMCreate(ctx context.Context, zone, machineType string, spot bool, ou
 		attribute.Bool(attributeSpot, spot),
 		attribute.String(attributeOutcome, outcome),
 	))
+}
+
+// recordZoneShares reports how a spot job's zones are weighted.
+func recordZoneShares(ctx context.Context, shares map[string]float64) {
+	pool := strings.Join(slices.Sorted(maps.Keys(shares)), "+")
+	for zone, share := range shares {
+		getTelemetry().zoneShare.Record(ctx, share, metric.WithAttributes(
+			attribute.String(attributeZone, zone),
+			attribute.String(attributePool, pool),
+		))
+	}
 }
 
 // recordPreemption counts a job lost to a preempted VM. A retried task counts it again.

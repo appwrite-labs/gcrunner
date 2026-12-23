@@ -4,7 +4,7 @@ variable "project_id" {
 }
 
 variable "zones" {
-  description = "Zone pool tried in round-robin order; empty falls back to the zones of region"
+  description = "Zone pool, spread evenly, with fewer spot VMs in zones that reclaimed many lately; empty falls back to the zones of region"
   type        = list(string)
   default     = []
 }

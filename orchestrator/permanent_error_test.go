@@ -40,7 +40,7 @@ func provision(t *testing.T, fail map[string]error) ([]string, error) {
 		return fail[zone]
 	})
 	labels := &RunnerLabels{Machine: "c3-standard-4", MachineMode: "exact"}
-	return tried, createRunnerInstance(context.Background(), labels, "vm", "jit", "owner", "repo")
+	return tried, createRunnerInstance(context.Background(), labels, "vm", 1, "jit", "owner", "repo")
 }
 
 // A deleted image gets the same answer in every zone and on every retry, so

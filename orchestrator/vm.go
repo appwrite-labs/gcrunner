@@ -1,6 +1,7 @@
 package function
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -146,7 +148,7 @@ func registryScript(zone string) string {
 // itself when that region has none. GCRUNNER_REGISTRY_PULLS is a comma-separated
 // list of region=url pairs.
 func pullRegistry(registry, zone string) string {
-	region := zone[:max(strings.LastIndex(zone, "-"), 0)]
+	region := regionOf(zone)
 	for _, pair := range strings.Split(os.Getenv("GCRUNNER_REGISTRY_PULLS"), ",") {
 		if cached, url, ok := strings.Cut(pair, "="); ok && cached == region {
 			return url
@@ -189,7 +191,7 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 	if err != nil {
 		return fmt.Errorf("generate JIT config: %w", err)
 	}
-	createErr := createRunnerInstance(ctx, labels, instanceName, jitConfig, owner, repo)
+	createErr := createRunnerInstance(ctx, labels, instanceName, event.WorkflowJob.RunAttempt, jitConfig, owner, repo)
 	if createErr != nil && ctx.Err() == nil && !errors.Is(createErr, errInsertUnknown) {
 		if err := removeIdleRunner(ctx, owner, repo, instanceName); err != nil {
 			log.Printf("Could not remove runner registration %s after failed VM creation: %v", instanceName, err)
@@ -201,12 +203,12 @@ func createRunnerVM(ctx context.Context, event WorkflowJobEvent, labels *RunnerL
 // createRunnerInstance tries every candidate zone. A zone that is out of quota
 // is skipped like any other soft failure, so one exhausted region does not hold
 // up a job the rest of the pool could run. Zones pinned with a zone= label
-// rotate like pool zones, so a runner preset that narrows the pool to a few
-// zones still spreads consecutive jobs across them.
+// are ordered like pool zones, so a runner preset that narrows the pool to a
+// few zones still spreads consecutive jobs across them.
 // If no zone accepts the job the last failure is returned, flagged as a quota
 // error when at least one zone was out of quota, which leaves Cloud Tasks to
 // retry once capacity frees.
-func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceName, jitConfig, owner, repo string) error {
+func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceName string, attempt int, jitConfig, owner, repo string) error {
 	repoFullName := owner + "/" + repo
 	cacheBucket := os.Getenv("GCRUNNER_CACHE_BUCKET")
 
@@ -222,9 +224,9 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 	guessed := false
 	switch {
 	case labels.Zone != "":
-		zones = rotate(strings.Split(labels.Zone, "+"), nextZoneOffset())
+		zones = strings.Split(labels.Zone, "+")
 	case len(configuredZones()) > 0:
-		zones = rotate(configuredZones(), nextZoneOffset())
+		zones = configuredZones()
 	default:
 		var zoneErr error
 		zones, zoneErr = ListZones(ctx, project, region)
@@ -233,13 +235,13 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 			zones = []string{region + "-a", region + "-b", region + "-c"}
 			guessed = true
 		}
-		zones = rotate(zones, nextZoneOffset())
 	}
+	zones = orderZones(ctx, zones, labels.Spot, instanceName, attempt)
 
 	var lastErr error
 	var outOfQuota []string
 	unmatched := 0
-	for _, zone := range zones {
+	for i, zone := range zones {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -280,6 +282,7 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 			outOfQuota = append(outOfQuota, zone)
 			lastErr = fmt.Errorf("failed to create VM in %s: %w", zone, err)
 			log.Printf("Out of quota in %s, trying next zone", zone)
+			otherRegionsFirst(zones[i+1:], zone)
 		case insertErrorFatal:
 			return fmt.Errorf("failed to create VM in %s: %w", zone, err)
 		case insertErrorPermanent:
@@ -304,6 +307,26 @@ func createRunnerInstance(ctx context.Context, labels *RunnerLabels, instanceNam
 	}
 
 	return fmt.Errorf("failed to create VM in any zone: %w", lastErr)
+}
+
+// otherRegionsFirst moves the zones that share a region with zone behind the
+// others: quota is counted per region, so they are most likely out of it too.
+func otherRegionsFirst(zones []string, zone string) {
+	region := regionOf(zone)
+	slices.SortStableFunc(zones, func(a, b string) int {
+		return cmp.Compare(sameRegion(a, region), sameRegion(b, region))
+	})
+}
+
+func sameRegion(zone, region string) int {
+	if regionOf(zone) == region {
+		return 1
+	}
+	return 0
+}
+
+func regionOf(zone string) string {
+	return zone[:max(strings.LastIndex(zone, "-"), 0)]
 }
 
 // configuredZones is the GCRUNNER_ZONES pool, a comma-separated list that lets
@@ -577,41 +600,27 @@ func jobsPreempted(ctx context.Context, jobs []WorkflowJob) (bool, error) {
 		}
 		pending[job.RunnerName] = job
 	}
-	client, err := compute.NewGlobalOperationsRESTClient(ctx, computeOptions...)
-	if err != nil {
-		return false, fmt.Errorf("create compute client: %w", err)
-	}
-	defer client.Close()
-
-	it := client.AggregatedList(ctx, &computepb.AggregatedListGlobalOperationsRequest{
-		Project: os.Getenv("GCP_PROJECT"),
-		Filter:  proto.String(fmt.Sprintf("operationType = %q", preemptedOperation)),
-	})
-	for {
-		scope, err := it.Next()
-		if err == iterator.Done {
-			return false, nil
-		}
+	for operation, err := range preemptions(ctx) {
 		if err != nil {
-			return false, fmt.Errorf("list preemptions: %w", err)
+			return false, err
 		}
-		for _, operation := range scope.Value.GetOperations() {
-			job, ok := pending[path.Base(operation.GetTargetLink())]
-			if !ok {
-				continue
-			}
-			at, err := time.Parse(time.RFC3339Nano, operation.GetInsertTime())
-			if err != nil {
-				return false, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
-			}
-			if !at.Before(job.StartedAt) && !at.After(job.CompletedAt) {
-				delete(pending, job.RunnerName)
-				if len(pending) == 0 {
-					return true, nil
-				}
+		job, ok := pending[path.Base(operation.GetTargetLink())]
+		if !ok {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, operation.GetInsertTime())
+		if err != nil {
+			return false, fmt.Errorf("parse preemption time %q: %w", operation.GetInsertTime(), err)
+		}
+		if !at.Before(job.StartedAt) && !at.After(job.CompletedAt) {
+			reclaimCache.add(newReclaim(operation, at))
+			delete(pending, job.RunnerName)
+			if len(pending) == 0 {
+				return true, nil
 			}
 		}
 	}
+	return false, nil
 }
 
 func deleteRunnerVM(ctx context.Context, name string) error {
