@@ -81,10 +81,14 @@ func (c *ReclaimCache) recent() []Reclaim {
 }
 
 // add records a reclaim found before the next refresh, so that the rerun it
-// causes already knows about it.
+// causes already knows about it. Without a list to trust it starts a new one.
 func (c *ReclaimCache) add(reclaim Reclaim) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if now := c.nowFunc(); now.Sub(c.fetchedAt) >= c.maxAge {
+		c.reclaims = nil
+		c.fetchedAt = now
+	}
 	if !slices.ContainsFunc(c.reclaims, func(known Reclaim) bool { return known.instance == reclaim.instance }) {
 		c.reclaims = append(slices.Clone(c.reclaims), reclaim)
 	}

@@ -117,6 +117,24 @@ func TestAPreemptedJobsReclaimIsKnownToItsRerun(t *testing.T) {
 	}
 }
 
+func TestAConfirmedReclaimCountsWithoutAList(t *testing.T) {
+	now := time.Now()
+	for name, fetchedAt := range map[string]time.Time{"never read": {}, "too old": now.Add(-2 * time.Hour)} {
+		cache := &ReclaimCache{
+			reclaims:  reclaimed("zone-b", "old", 1, now),
+			fetchedAt: fetchedAt,
+			triedAt:   now,
+			ttl:       time.Minute,
+			maxAge:    time.Hour,
+			nowFunc:   func() time.Time { return now },
+		}
+		cache.add(Reclaim{instance: "gcrunner-7-42", zone: "zone-a", at: now})
+		if got := cache.recent(); len(got) != 1 || got[0].instance != "gcrunner-7-42" {
+			t.Errorf("%s: got %+v, want the confirmed reclaim alone", name, got)
+		}
+	}
+}
+
 func TestQuotaErrorsMoveOnToAnotherRegion(t *testing.T) {
 	zoneOffset.Store(0)
 	var tried []string
