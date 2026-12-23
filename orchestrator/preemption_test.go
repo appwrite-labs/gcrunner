@@ -437,6 +437,8 @@ func TestBatchOnlyVerifiedPreemptions(t *testing.T) {
 		{"all preempted", WorkflowJob{Conclusion: "success"}, "failed"},
 		{"real failure on next page", WorkflowJob{Conclusion: "failure", RunnerName: lint.RunnerName, StartedAt: jobStart, CompletedAt: jobEnd, RunAttempt: 1}, "42"},
 		{"timeout on next page", WorkflowJob{Conclusion: "timed_out"}, "42"},
+		{"gate failed after all preempted", WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd, CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}, "failed"},
+		{"real failure started before they ended", WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd.Add(-time.Second), CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}, "42"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			jobs := []WorkflowJob{current, sibling}
@@ -448,6 +450,13 @@ func TestBatchOnlyVerifiedPreemptions(t *testing.T) {
 				t.Fatalf("status %d and reruns %v, want 200 and just %s", status, gh.rerunIDs, tc.want)
 			}
 		})
+	}
+
+	failed := WorkflowJob{ID: 44, Conclusion: "failure", RunnerName: "gcrunner-7-44", StartedAt: jobStart, CompletedAt: jobEnd, RunAttempt: 1}
+	gate := WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd, CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}
+	mixed := &github{latest: []WorkflowJob{current, sibling, failed, gate}, rerunStatus: http.StatusCreated}
+	if code := failedJob(t, 1, mixed, jobStart.Add(5*time.Minute)); code != http.StatusOK || len(mixed.rerunIDs) != 1 || mixed.rerunIDs[0] != "42" {
+		t.Errorf("real failure beside a gate: status %d and reruns %v, want only 42", code, mixed.rerunIDs)
 	}
 
 	sibling.CompletedAt = jobStart.Add(time.Minute)
