@@ -63,6 +63,14 @@ resource "google_cloud_run_v2_service" "webhook" {
         value = var.image_project
       }
       env {
+        name  = "GCRUNNER_NETWORK"
+        value = var.network
+      }
+      env {
+        name  = "GCRUNNER_SUBNETWORK"
+        value = var.subnetwork
+      }
+      env {
         name  = "CLOUD_TASKS_QUEUE"
         value = google_cloud_tasks_queue.webhook.id
       }

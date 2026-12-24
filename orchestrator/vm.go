@@ -435,7 +435,7 @@ func runnerInstance(name, zone, machineType string, labels *RunnerLabels, startu
 
 	diskSizeGB := parseDiskSize(labels.Disk)
 
-	return &computepb.Instance{
+	instance := &computepb.Instance{
 		Name:        proto.String(name),
 		MachineType: proto.String(machineType),
 		Disks: []*computepb.AttachedDisk{
@@ -489,6 +489,14 @@ func runnerInstance(name, zone, machineType string, labels *RunnerLabels, startu
 		},
 		Scheduling: scheduling(labels),
 	}
+	// Custom-mode VPCs require an explicit subnet even when it is named default.
+	if network := os.Getenv("GCRUNNER_NETWORK"); network != "" {
+		instance.NetworkInterfaces[0].Network = proto.String(network)
+	}
+	if subnetwork := os.Getenv("GCRUNNER_SUBNETWORK"); subnetwork != "" {
+		instance.NetworkInterfaces[0].Subnetwork = proto.String(subnetwork)
+	}
+	return instance
 }
 
 // GitHub stops a job after its timeout-minutes, six hours unless the workflow

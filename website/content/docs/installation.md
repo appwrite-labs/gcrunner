@@ -52,6 +52,14 @@ terraform init -backend-config="bucket=YOUR_PROJECT_ID-gcrunner-tfstate" -backen
 terraform apply -var="project_id=YOUR_PROJECT_ID"
 ```
 
+Runner VMs join the project's `default` network. To use another VPC, pass its network and subnetwork. A custom-mode network needs the subnetwork, because Compute Engine only picks one automatically in auto-mode networks. The subnetwork must be in the region of the runner zones, and runners need outbound internet access to reach GitHub.
+
+```sh
+terraform apply -var="project_id=YOUR_PROJECT_ID" \
+  -var="network=projects/YOUR_PROJECT_ID/global/networks/ci" \
+  -var="subnetwork=projects/YOUR_PROJECT_ID/regions/us-central1/subnetworks/ci-runners"
+```
+
 ### Set up the GitHub App
 
 After Terraform completes, get the setup URL:
