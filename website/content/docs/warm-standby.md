@@ -19,11 +19,17 @@ jobs:
 
 A pooled runner is not tied to one run: any job in the repository with the same labels can take it. A pooled job with no standby available gets its own VM as usual.
 
-> **Forks.** GitHub can hand a standby any job that asks for its labels, including one from a fork's pull request, before gcrunner sees the job. gcrunner then fails and cancels that run, but the job may already have started on the standby with the runner's service account. Use pooled jobs only in repositories that do not run workflows from forks on self-hosted runners, for example a private repository with fork pull request workflows turned off.
+## Forks
+
+GitHub, not gcrunner, hands jobs to a registered runner, so a fork's job asking for a pooled runner's labels could start on it, with the runner's service account, before gcrunner sees the job. gcrunner therefore starts pooled runners, standby or not, only in private repositories with **Run workflows from fork pull requests** turned off (Settings → Actions → General).
+
+Anywhere else, including where the GitHub App may not read that setting, a pooled job gets a failed check and its run is cancelled. Use `gcrunner=${{ github.run_id }}` there.
+
+The setting is checked when a runner is created. Before turning it on, or making the repository public, set `warm_standby_ttl` to empty and wait out the old TTL, since a standby already waiting stays available to any job until then.
 
 ## How it works
 
-When a pooled job starts, gcrunner checks how many runners with that job's labels are idle or still booting. If fewer than `warm_standby_max`, it starts a standby VM registered with the same labels. Starts are limited to one check per repository and runner shape per minute, so a burst of jobs does not start a burst of standbys.
+When a pooled job starts, gcrunner checks how many runners with that job's labels are idle or still booting. If fewer than `warm_standby_max`, it starts a standby VM registered with the same labels. Starts are limited to one check per repository and `gcrunner` label per minute, so a burst of jobs does not start a burst of standbys.
 
 When the next pooled job is queued and a standby is idle or booting, gcrunner waits a few seconds for GitHub to hand the job to it, and creates a VM only if the job is still queued. A standby that gets no job within `warm_standby_ttl` deletes itself, and like every runner VM it runs one job and is then deleted.
 
@@ -33,7 +39,7 @@ When the next pooled job is queued and a standby is idle or booting, gcrunner wa
 |---|---|---|
 | `warm_standby_ttl` | *(empty, disabled)* | How long a standby waits for a job, such as `15m` |
 | `warm_standby_window` | `always` | When standbys are started, such as `mon-fri:08:00-19:00:America/New_York`; days are `mon-fri` or `all` |
-| `warm_standby_max` | `1` | Most idle standbys kept per repository and runner shape |
+| `warm_standby_max` | `1` | Most idle standbys kept per repository and `gcrunner` label |
 
 ```sh
 terraform apply -var="project_id=YOUR_PROJECT_ID" \

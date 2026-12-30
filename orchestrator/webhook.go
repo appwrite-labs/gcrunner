@@ -408,7 +408,7 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		taskPath = "/task/completed"
 	case "in_progress":
 		if isPooledJob(job) && warmStandbyEnabled(warmPoolNow()) {
-			if err := enqueueStandby(ctx, body, payload.Repository, job); err != nil {
+			if err := enqueueStandby(ctx, body, payload.Repository, payload.WorkflowJob.Labels); err != nil {
 				log.Printf("WARN enqueuing standby check for job %d: %v", payload.WorkflowJob.ID, err)
 			}
 		}
@@ -610,7 +610,10 @@ func provisionJob(ctx context.Context, event WorkflowJobEvent) (*RunnerLabels, e
 		if handled, err := standbyHandledJob(ctx, event, job); err != nil || handled {
 			return nil, err
 		}
-		if !isPooledJob(job) {
+		if isPooledJob(job) {
+			// This job's own VM can be given to another job too.
+			err = checkPoolAllowed(ctx, event.Repository)
+		} else {
 			err = checkRunSource(ctx, event)
 		}
 	}

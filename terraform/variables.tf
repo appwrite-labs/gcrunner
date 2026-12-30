@@ -22,7 +22,7 @@ variable "warm_standby_window" {
 }
 
 variable "warm_standby_max" {
-  description = "Most idle standby VMs kept per runner shape"
+  description = "Most idle standby VMs kept per repository and gcrunner label"
   type        = number
   default     = 1
 

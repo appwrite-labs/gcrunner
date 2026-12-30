@@ -70,12 +70,73 @@ func standbyPresetSlug(job *JobLabels) string {
 	return slug
 }
 
-// standbyPoolKey names one repository's standby pool for a preset. The queue
-// and project are shared by every repository, and a standby's runner
-// registration serves only its own, so the key carries a hash of it.
-func standbyPoolKey(repository Repository, job *JobLabels) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(repository.FullName)))
-	return fmt.Sprintf("%s-%x", standbyPresetSlug(job), sum[:4])
+// standbyPoolKey names one repository's standby pool for a pool label. GitHub
+// gives a standby only jobs of its own repository with exactly its label, while
+// the queue and project are shared and the readable preset is shortened, so the
+// key carries a hash of both. The hash stays at 8 characters because the VM name
+// built from the key is at Compute Engine's 63-character limit.
+func standbyPoolKey(repository Repository, labels []string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(repository.FullName + "\n" + poolLabelString(labels))))
+	return fmt.Sprintf("%s-%x", standbyPresetSlug(parseJobLabels(labels)), sum[:4])
+}
+
+// checkPoolAllowed refuses pooled runners where a fork's workflow could reach
+// one. GitHub, not gcrunner, assigns jobs to a registered runner, so a fork's job
+// asking for the pool label can start on it before its source is checked. Only a
+// private repository that runs no workflows from forks rules that out, and one
+// whose setting cannot be read is refused too.
+func checkPoolAllowed(ctx context.Context, repository Repository) error {
+	const advice = "use gcrunner=${{ github.run_id }} instead of gcrunner=pool"
+	if !repository.Private {
+		return fmt.Errorf("%w: pooled runners are only available in private repositories, since a fork's job could take one; %s", errConfiguration, advice)
+	}
+	allowed, err := forkWorkflowsLookup(ctx, repository.Owner.Login, repository.Name)
+	var ghErr *githubError
+	if errors.As(err, &ghErr) && !strings.Contains(ghErr.Body, "rate limit") &&
+		(ghErr.Status == http.StatusForbidden || ghErr.Status == http.StatusNotFound) {
+		return fmt.Errorf("%w: pooled runners need proof that %s runs no workflows from forks, but its setting could not be read (%v); %s",
+			errConfiguration, repository.FullName, err, advice)
+	}
+	if err != nil {
+		return fmt.Errorf("read fork workflow setting of %s: %w", repository.FullName, err)
+	}
+	if allowed {
+		return fmt.Errorf("%w: %s runs workflows from fork pull requests, and a fork's job could take a pooled runner; turn that setting off or %s",
+			errConfiguration, repository.FullName, advice)
+	}
+	return nil
+}
+
+// forkWorkflowsAllowed reports whether a private repository runs workflows from
+// fork pull requests.
+func forkWorkflowsAllowed(ctx context.Context, owner, repo string) (bool, error) {
+	installationToken, err := getInstallationToken(ctx, owner)
+	if err != nil {
+		return false, fmt.Errorf("get installation token: %w", err)
+	}
+	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/permissions/fork-pr-workflows-private-repos", owner, repo)
+	resp, err := githubRequest(ctx, http.MethodGet, endpoint, installationToken)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, &githubError{Status: resp.StatusCode, Body: string(body)}
+	}
+	var settings struct {
+		Run *bool `json:"run_workflows_from_fork_pull_requests"`
+	}
+	if err := json.Unmarshal(body, &settings); err != nil {
+		return false, fmt.Errorf("decode fork workflow setting: %w", err)
+	}
+	if settings.Run == nil {
+		return false, errors.New("GitHub's answer has no run_workflows_from_fork_pull_requests")
+	}
+	return *settings.Run, nil
 }
 
 func warmStandbyTTL() time.Duration {
@@ -177,19 +238,20 @@ func warmStandbyEnabled(now time.Time) bool {
 
 // Indirections for deterministic tests.
 var (
-	warmPoolNow        = time.Now
-	standbyPollDelays  = []time.Duration{1500 * time.Millisecond, 2500 * time.Millisecond}
-	poolRunnersLookup  = listPoolRunners
-	standbyVMsLookup   = listActiveStandbyVMs
-	mintStandbyJIT     = generateJITConfig
-	provisionStandbyVM = createStandbyRunnerInstance
+	warmPoolNow         = time.Now
+	forkWorkflowsLookup = forkWorkflowsAllowed
+	standbyPollDelays   = []time.Duration{1500 * time.Millisecond, 2500 * time.Millisecond}
+	poolRunnersLookup   = listPoolRunners
+	standbyVMsLookup    = listActiveStandbyVMs
+	mintStandbyJIT      = generateJITConfig
+	provisionStandbyVM  = createStandbyRunnerInstance
 )
 
-// enqueueStandby schedules at most one standby check per repository and preset
+// enqueueStandby schedules at most one standby check per repository and pool label
 // per 60-second bucket so bursts of concurrent jobs cannot spawn multiple standby VMs.
-func enqueueStandby(ctx context.Context, body []byte, repository Repository, job *JobLabels) error {
+func enqueueStandby(ctx context.Context, body []byte, repository Repository, labels []string) error {
 	now := warmPoolNow()
-	name := fmt.Sprintf("standby-%s-%d", standbyPoolKey(repository, job), now.Unix()/60)
+	name := fmt.Sprintf("standby-%s-%d", standbyPoolKey(repository, labels), now.Unix()/60)
 	err := schedule(ctx, standbyPath, body, name, now)
 	if status.Code(err) == codes.AlreadyExists {
 		return nil
@@ -226,7 +288,7 @@ func standbyHandledJob(ctx context.Context, event WorkflowJobEvent, job *JobLabe
 		// A standby may have just flipped busy=true milliseconds before GitHub
 		// updated the job's status from queued to in_progress. Only wait when a
 		// standby VM for this preset actually exists in GCE (0ms penalty when cold).
-		if vmNames, vmErr := standbyVMsLookup(ctx, standbyPoolKey(event.Repository, job)); vmErr == nil && len(vmNames) > 0 {
+		if vmNames, vmErr := standbyVMsLookup(ctx, standbyPoolKey(event.Repository, event.WorkflowJob.Labels)); vmErr == nil && len(vmNames) > 0 {
 			hasStandby = true
 		}
 	}
@@ -268,6 +330,13 @@ func handleStandby(ctx context.Context, event WorkflowJobEvent) error {
 	if poolLabel == "" {
 		return nil
 	}
+	if err := checkPoolAllowed(ctx, event.Repository); err != nil {
+		if errors.Is(err, errConfiguration) {
+			log.Printf("Job %d: no standby: %v", event.WorkflowJob.ID, err)
+			return nil
+		}
+		return err
+	}
 	if err := checkRunSource(ctx, event); err != nil {
 		return err
 	}
@@ -276,7 +345,7 @@ func handleStandby(ctx context.Context, event WorkflowJobEvent) error {
 		return err
 	}
 	owner, repo := event.Repository.Owner.Login, event.Repository.Name
-	pool := standbyPoolKey(event.Repository, job)
+	pool := standbyPoolKey(event.Repository, event.WorkflowJob.Labels)
 
 	idleRunners, busyNames, err := poolRunnersLookup(ctx, owner, repo, poolLabel)
 	if err != nil {
