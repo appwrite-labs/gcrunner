@@ -165,3 +165,36 @@ func TestDockerNetworkSetup(t *testing.T) {
 		})
 	}
 }
+
+func TestDockerNetworkSkipsOnlyHealthyUnchangedConfiguration(t *testing.T) {
+	host := newDockerTestHost(t)
+	restarts := filepath.Join(host.configDir, "restarts")
+	script := "#!/bin/bash\nset -eu\necho restart >> \"$GCRUNNER_DOCKER_CONFIG_DIR/restarts\"\njq -r .mtu \"$GCRUNNER_DOCKER_CONFIG_DIR/daemon.json\" > \"$TEST_DOCKER_STATE\"\n"
+	if err := os.WriteFile(filepath.Join(host.bin, "systemctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(wantRestarts int, extraEnv ...string) {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", dockerNetworkScript)
+		cmd.Env = append(append([]string{}, host.env...), extraEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("startup: %v\n%s", err, out)
+		}
+		data, err := os.ReadFile(restarts)
+		if err != nil || strings.Count(string(data), "restart\n") != wantRestarts {
+			t.Fatalf("restarts = %q, want %d (error: %v)", data, wantRestarts, err)
+		}
+	}
+	run(1) // Fresh host must configure Docker.
+	run(1) // Identical image and live bridge need no restart.
+	if err := os.WriteFile(host.state, []byte("1500\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(2)                       // Correct file alone is insufficient: repair the live bridge.
+	run(3, "TEST_HOST_MTU=8896") // A different VPC still reconfigures Docker.
+	run(3, "TEST_HOST_MTU=8896")
+	if err := os.Remove(host.state); err != nil {
+		t.Fatal(err)
+	}
+	run(4, "TEST_HOST_MTU=8896") // Failed inspection must fall back to restart.
+}

@@ -43,6 +43,14 @@ jq -s --argjson mtu "${mtu}" --argjson major "${major}" '
     else . end
 ' "${existing}" > "${tmp}"
 dockerd --validate --config-file "${tmp}"
+# Images can already contain the correct configuration. Skip the restart only
+# when both the saved settings and the running bridge agree with this host.
+if [ -f "${config}" ] && cmp -s "${config}" "${tmp}" &&
+  [ "$(docker network inspect bridge --format '{{ index .Options "com.docker.network.driver.mtu" }}' 2>/dev/null || true)" = "${mtu}" ]; then
+  chmod 600 "${config}"
+  echo "Docker network MTU ${mtu} already configured; skipping restart"
+  exit 0
+fi
 # Existing settings may contain proxy credentials. Never make them readable
 # by the unprivileged runner when replacing the daemon configuration.
 chmod 600 "${tmp}"
