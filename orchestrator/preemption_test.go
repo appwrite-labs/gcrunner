@@ -19,6 +19,9 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/api/option"
+
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 var (
@@ -111,6 +114,10 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 			runner = strconv.FormatInt(g.jobRunnerID, 10)
 		}
 		return answer(http.StatusOK, fmt.Sprintf(`{"status": %q, "runner_id": %s}`, g.jobStatus, runner))
+	case req.URL.Path == "/repos/appwrite-labs/cloud/actions/runs/7/rerun-failed-jobs" && req.Method == http.MethodPost:
+		g.reruns++
+		g.rerunIDs = append(g.rerunIDs, "failed")
+		return answer(g.rerunStatus, `{}`)
 	case strings.HasPrefix(req.URL.Path, "/repos/appwrite-labs/cloud/actions/jobs/") && strings.HasSuffix(req.URL.Path, "/rerun"):
 		g.reruns++
 		g.rerunIDs = append(g.rerunIDs, strings.Split(req.URL.Path, "/")[6])
@@ -332,6 +339,15 @@ func recordSchedule(t *testing.T) *[]scheduledTask {
 }
 
 func TestAPreemptedJobIsRerunOnceItsRunHasCompleted(t *testing.T) {
+	original := schedule
+	schedule = func(context.Context, string, []byte, string, time.Time) error {
+		return fmt.Errorf("create task: %w", grpcstatus.Error(codes.AlreadyExists, "name taken"))
+	}
+	code := failedJob(t, 1, &github{runStatus: "in_progress", rerunStatus: http.StatusCreated}, jobStart.Add(5*time.Minute))
+	schedule = original
+	if code != http.StatusOK {
+		t.Errorf("rerun check already scheduled: status %d, want 200", code)
+	}
 	for _, status := range []string{"queued", "in_progress"} {
 		gh := &github{runStatus: status, rerunStatus: http.StatusCreated}
 		tasks := recordSchedule(t)
@@ -424,4 +440,46 @@ func TestOnlyFailuresThatRanHereCheckForPreemption(t *testing.T) {
 	computeOptions = []option.ClientOption{option.WithEndpoint(server.URL), option.WithoutAuthentication()}
 	completedJob(t, 42, "gcrunner-7-42", gcrunnerLabels)
 	completedJob(t, 42, "", gcrunnerLabels)
+}
+
+func TestBatchOnlyVerifiedPreemptions(t *testing.T) {
+	// The operations fixture also reports VM 41 preempted ten minutes in.
+	sibling := WorkflowJob{ID: 41, Name: "test", RunAttempt: 1, RunnerName: "gcrunner-7-41", StartedAt: jobStart, CompletedAt: jobEnd, Conclusion: "failure"}
+	current := build
+	current.CompletedAt, current.Conclusion = jobEnd, "failure"
+	for _, tc := range []struct {
+		name string
+		last WorkflowJob
+		want string
+	}{
+		{"all preempted", WorkflowJob{Conclusion: "success"}, "failed"},
+		{"real failure on next page", WorkflowJob{Conclusion: "failure", RunnerName: lint.RunnerName, StartedAt: jobStart, CompletedAt: jobEnd, RunAttempt: 1}, "42"},
+		{"timeout on next page", WorkflowJob{Conclusion: "timed_out"}, "42"},
+		{"gate failed after all preempted", WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd, CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}, "failed"},
+		{"real failure started before they ended", WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd.Add(-time.Second), CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}, "42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs := []WorkflowJob{current, sibling}
+			for len(jobs) < 20 {
+				jobs = append(jobs, WorkflowJob{Conclusion: "skipped"})
+			}
+			gh := &github{latest: append(jobs, tc.last), rerunStatus: http.StatusCreated}
+			if status := failedJob(t, 1, gh, jobStart.Add(5*time.Minute)); status != http.StatusOK || len(gh.rerunIDs) != 1 || gh.rerunIDs[0] != tc.want {
+				t.Fatalf("status %d and reruns %v, want 200 and just %s", status, gh.rerunIDs, tc.want)
+			}
+		})
+	}
+
+	failed := WorkflowJob{ID: 44, Conclusion: "failure", RunnerName: "gcrunner-7-44", StartedAt: jobStart, CompletedAt: jobEnd, RunAttempt: 1}
+	gate := WorkflowJob{ID: 43, Conclusion: "failure", RunnerName: "gcrunner-7-43", StartedAt: jobEnd, CompletedAt: jobEnd.Add(time.Minute), RunAttempt: 1}
+	mixed := &github{latest: []WorkflowJob{current, sibling, failed, gate}, rerunStatus: http.StatusCreated}
+	if code := failedJob(t, 1, mixed, jobStart.Add(5*time.Minute)); code != http.StatusOK || len(mixed.rerunIDs) != 1 || mixed.rerunIDs[0] != "42" {
+		t.Errorf("real failure beside a gate: status %d and reruns %v, want only 42", code, mixed.rerunIDs)
+	}
+
+	sibling.CompletedAt = jobStart.Add(time.Minute)
+	gh := &github{latest: []WorkflowJob{current, sibling}, rerunStatus: http.StatusCreated}
+	if code := failedJob(t, 1, gh, jobStart.Add(5*time.Minute)); code != http.StatusOK || len(gh.rerunIDs) != 1 || gh.rerunIDs[0] != "42" {
+		t.Errorf("preemption after sibling exited: status %d and reruns %v, want only 42", code, gh.rerunIDs)
+	}
 }

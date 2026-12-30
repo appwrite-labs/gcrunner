@@ -30,7 +30,7 @@ jobs:
 | Label | Default | Description |
 |---|---|---|
 | `machine` | `n2d-standard-2` | GCE machine type |
-| `spot` | `true` | Spot VMs (60-91% cheaper), auto-fallback to on-demand |
+| `spot` | `true` | Spot VMs (60-91% cheaper); `false` uses on-demand |
 | `disk` | `75gb` | Boot disk size |
 | `disk-type` | `pd-ssd` | Boot disk type |
 | `image` | `ubuntu24-full-x64` | Runner image family |
