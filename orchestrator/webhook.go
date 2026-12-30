@@ -392,12 +392,18 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Jobs for other runners never get a task: the task would only find
+	// they are not ours, and in a busy repository they would crowd the queue
+	// ahead of the jobs that are.
+	if parseJobLabels(payload.WorkflowJob.Labels) == nil {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "ok")
+		return
+	}
 	// Counted here rather than in the task, which Cloud Tasks may run many
 	// times for one job.
-	if parseJobLabels(payload.WorkflowJob.Labels) != nil {
-		recordJob(ctx, payload)
-		defer flushMetrics(ctx)
-	}
+	recordJob(ctx, payload)
+	defer flushMetrics(ctx)
 
 	var taskPath string
 	switch payload.Action {
