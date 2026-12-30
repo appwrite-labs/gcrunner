@@ -80,3 +80,12 @@ resource "google_storage_bucket_iam_member" "runner_cache" {
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.runner.email}"
 }
+
+# Read-only access for people and tools outside this stack
+resource "google_project_iam_member" "viewer" {
+  for_each = toset(var.viewers)
+
+  project = var.project_id
+  role    = "roles/viewer"
+  member  = each.value
+}

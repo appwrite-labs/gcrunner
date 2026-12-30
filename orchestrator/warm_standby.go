@@ -416,5 +416,6 @@ func createStandbyRunnerInstance(ctx context.Context, labels *RunnerLabels, inst
 		extraLabels:        map[string]string{standbyLabelKey: pool},
 		maxRunDuration:     ttl + lifetime(labels.Timeout),
 	}
-	return createRunnerInstanceWithOptions(ctx, labels, instanceName, jitConfig, owner, repo, opts)
+	// A standby belongs to no run, so it is never a rerun with zones to avoid.
+	return createRunnerInstanceWithOptions(ctx, labels, instanceName, 1, jitConfig, owner, repo, opts)
 }

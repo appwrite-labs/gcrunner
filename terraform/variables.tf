@@ -4,7 +4,7 @@ variable "project_id" {
 }
 
 variable "zones" {
-  description = "Zone pool tried in round-robin order; empty falls back to the zones of region"
+  description = "Zone pool, spread evenly, with fewer spot VMs in zones that reclaimed many lately; empty falls back to the zones of region"
   type        = list(string)
   default     = []
 }
@@ -113,4 +113,10 @@ variable "telemetry_environment" {
   description = "deployment.environment.name every metric carries"
   type        = string
   default     = "production"
+}
+
+variable "viewers" {
+  description = "IAM members granted roles/viewer on the project, such as a monitoring tool's principal; Viewer reads configuration, metrics and logs but no secret values"
+  type        = list(string)
+  default     = []
 }
