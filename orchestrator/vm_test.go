@@ -452,3 +452,44 @@ func TestComputeStockoutPermitsZoneFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlyAQueuedTasksFirstAttemptSkipsTheLeftoverChecks(t *testing.T) {
+	for name, c := range map[string]struct {
+		path, retry string
+		checked     bool
+	}{
+		"queued task, first attempt": {"/task/queued", "0", false},
+		"queued task, retry":         {"/task/queued", "1", true},
+		"check replacing a lost VM":  {checkPath, "0", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gh := &github{registered: true, tokenExpiry: time.Now().Add(time.Hour)}
+			useGitHub(t, gh)
+			searches := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				searches++
+				fmt.Fprint(w, `{"items":{}}`)
+			}))
+			defer server.Close()
+			original := computeOptions
+			t.Cleanup(func() { computeOptions = original })
+			computeOptions = []option.ClientOption{option.WithEndpoint(server.URL), option.WithoutAuthentication()}
+			t.Setenv("GCP_PROJECT", "p")
+			t.Setenv("GCRUNNER_ZONES", "europe-west3-a")
+			withInsert(t, func(context.Context, string, *computepb.Instance) error { return nil })
+
+			ctx := context.Background()
+			if c.path == "/task/queued" {
+				ctx = withTaskRetry(ctx, c.retry)
+			}
+			event := WorkflowJobEvent{WorkflowJob: WorkflowJob{RunID: 7, ID: 42}, Repository: cloudRepository}
+			if err := createRunnerVM(ctx, event, &RunnerLabels{Machine: "c3-standard-4", MachineMode: "exact"}); err != nil {
+				t.Fatal(err)
+			}
+			if (searches > 0) != c.checked || (gh.runnerDeletes == 1) != c.checked || gh.registrations != 1 {
+				t.Errorf("%d Compute searches, %d stale registrations removed and %d registrations, want checked %t and one registration",
+					searches, gh.runnerDeletes, gh.registrations, c.checked)
+			}
+		})
+	}
+}

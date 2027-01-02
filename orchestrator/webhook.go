@@ -491,6 +491,11 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 
 	retryCount := r.Header.Get("X-CloudTasks-TaskRetryCount")
 	log.Printf("Task %s: action=%s job=%d retry=%s", r.URL.Path, payload.Action, payload.WorkflowJob.ID, retryCount)
+	if r.URL.Path == "/task/queued" {
+		// A check's replacement reuses the lost VM's name, so it always
+		// clears the old registration; only a queued task may skip that.
+		ctx = withTaskRetry(ctx, retryCount)
+	}
 
 	task := path.Base(r.URL.Path)
 	switch r.URL.Path {

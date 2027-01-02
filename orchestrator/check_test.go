@@ -33,6 +33,8 @@ type recovery struct {
 	failSchedule  int
 	failProvision int
 	created       time.Time
+	retryCount    string
+	firstAttempts []bool
 }
 
 func newRecovery(t *testing.T, config string) *recovery {
@@ -46,12 +48,13 @@ func newRecovery(t *testing.T, config string) *recovery {
 	})
 	r.useConfig(config)
 	queuedJobStatus = jobStatus
-	provisionVM = func(_ context.Context, _ WorkflowJobEvent, labels *RunnerLabels) error {
+	provisionVM = func(ctx context.Context, _ WorkflowJobEvent, labels *RunnerLabels) error {
 		if r.failProvision > 0 {
 			r.failProvision--
 			return errors.New("every zone out of quota")
 		}
 		r.runners = append(r.runners, *labels)
+		r.firstAttempts = append(r.firstAttempts, firstTaskAttempt(ctx))
 		return nil
 	}
 	findZone = func(context.Context, string) (string, error) { return r.zone, nil }
@@ -81,6 +84,9 @@ func (r *recovery) useConfig(config string) {
 func (r *recovery) deliver(task pendingTask) int {
 	request := httptest.NewRequest(http.MethodPost, task.path, strings.NewReader(string(task.body)))
 	request.Header.Set("X-CloudTasks-TaskName", "task-42")
+	if r.retryCount != "" {
+		request.Header.Set("X-CloudTasks-TaskRetryCount", r.retryCount)
+	}
 	response := httptest.NewRecorder()
 	HandleTask(response, request)
 	return response.Code
@@ -231,5 +237,24 @@ func TestAQueuedTaskCreatesNoVMForAJobThatLeftTheQueue(t *testing.T) {
 		if len(r.runners) != c.runners || len(r.pending) != c.runners {
 			t.Errorf("%s: %d runners and %d checks pending, want %d of each", name, len(r.runners), len(r.pending), c.runners)
 		}
+	}
+}
+
+func TestHandleTaskMarksOnlyAQueuedTasksFirstAttempt(t *testing.T) {
+	for retry, first := range map[string]bool{"0": true, "1": false} {
+		r := newRecovery(t, deployConfig)
+		r.retryCount = retry
+		r.queue()
+		if len(r.firstAttempts) != 1 || r.firstAttempts[0] != first {
+			t.Errorf("queued task with retry count %s: first attempts %v, want [%t]", retry, r.firstAttempts, first)
+		}
+	}
+
+	r := newRecovery(t, deployConfig)
+	r.queue()
+	r.retryCount = "0"
+	r.drain()
+	if len(r.firstAttempts) < 2 || slices.Contains(r.firstAttempts[1:], true) {
+		t.Errorf("first attempts %v, want a replacement and none of the check's counted as a first attempt", r.firstAttempts)
 	}
 }
