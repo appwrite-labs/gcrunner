@@ -63,6 +63,10 @@ resource "google_cloud_run_v2_service" "webhook" {
         value = var.image_project
       }
       env {
+        name  = "GCRUNNER_RESOURCE_LABELS"
+        value = join(",", [for k, v in var.runner_labels : "${k}=${v}"])
+      }
+      env {
         name  = "CLOUD_TASKS_QUEUE"
         value = google_cloud_tasks_queue.webhook.id
       }
