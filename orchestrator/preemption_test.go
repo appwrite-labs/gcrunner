@@ -67,6 +67,9 @@ type github struct {
 	runnerDeletes    int
 	registrationWait string
 	registrations    int
+	// forkWorkflows answers the private repository fork setting, with forkWorkflowsStatus when set.
+	forkWorkflows       string
+	forkWorkflowsStatus int
 }
 
 func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -115,6 +118,11 @@ func (g *github) RoundTrip(req *http.Request) (*http.Response, error) {
 		g.reruns++
 		g.rerunIDs = append(g.rerunIDs, strings.Split(req.URL.Path, "/")[6])
 		return answer(g.rerunStatus, `{"message": "This workflow is already running"}`)
+	case req.URL.Path == "/repos/appwrite-labs/cloud/actions/permissions/fork-pr-workflows-private-repos":
+		if g.forkWorkflowsStatus != 0 {
+			return answer(g.forkWorkflowsStatus, g.forkWorkflows)
+		}
+		return answer(http.StatusOK, g.forkWorkflows)
 	case strings.HasSuffix(req.URL.Path, "/actions/runners/generate-jitconfig"):
 		g.registrations++
 		if g.registrationWait != "" {

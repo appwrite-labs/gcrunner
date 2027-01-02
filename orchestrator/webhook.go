@@ -394,7 +394,8 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Counted here rather than in the task, which Cloud Tasks may run many
 	// times for one job.
-	if parseJobLabels(payload.WorkflowJob.Labels) != nil {
+	job := parseJobLabels(payload.WorkflowJob.Labels)
+	if job != nil {
 		recordJob(ctx, payload)
 		defer flushMetrics(ctx)
 	}
@@ -405,8 +406,16 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		taskPath = "/task/queued"
 	case "completed":
 		taskPath = "/task/completed"
+	case "in_progress":
+		if isPooledJob(job) && warmStandbyEnabled(warmPoolNow()) {
+			if err := enqueueStandby(ctx, body, payload.Repository, payload.WorkflowJob.Labels); err != nil {
+				log.Printf("WARN enqueuing standby check for job %d: %v", payload.WorkflowJob.ID, err)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "ok")
+		return
 	default:
-		// in_progress only feeds the metrics above.
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "ok")
 		return
@@ -500,6 +509,8 @@ func HandleTask(w http.ResponseWriter, r *http.Request) {
 	case "/task/completed":
 		err = handleCompleted(ctx, payload)
 		sweep(ctx, payload)
+	case standbyPath:
+		err = handleStandby(ctx, payload)
 	case sweepPath:
 		err = handleSweep(ctx, payload)
 	case rerunPath:
@@ -585,12 +596,29 @@ func provisionJob(ctx context.Context, event WorkflowJobEvent) (*RunnerLabels, e
 		log.Printf("Job %d: not a gcrunner job, skipping", event.WorkflowJob.ID)
 		return nil, nil
 	}
-	if left, err := leftQueue(ctx, event); err != nil || left {
-		return nil, err
+	var err error
+	if isPooledJob(job) {
+		// A warm standby takes any job asking for its pool label, a fork's
+		// included, before this task runs, so the source is checked before
+		// anything that sees the job has started.
+		err = checkRunSource(ctx, event)
+	}
+	if err == nil {
+		if left, err := leftQueue(ctx, event); err != nil || left {
+			return nil, err
+		}
+		if handled, err := standbyHandledJob(ctx, event, job); err != nil || handled {
+			return nil, err
+		}
+		if isPooledJob(job) {
+			// This job's own VM can be given to another job too.
+			err = checkPoolAllowed(ctx, event.Repository)
+		} else {
+			err = checkRunSource(ctx, event)
+		}
 	}
 
 	var labels *RunnerLabels
-	err := checkRunSource(ctx, event)
 	if err == nil {
 		labels, err = resolveJob(ctx, event, job)
 	}
